@@ -1,3 +1,4 @@
+mod clip;
 pub mod soundcloud;
 pub mod spotify;
 pub mod youtube;
@@ -10,11 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use reqwest::Url;
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 
+use crate::audio::listen::listen;
 use crate::audio::stream::MediaSource;
 use crate::error::{Error, Result};
-use crate::model::{Collection, Provider, ProviderResult, Track};
+use crate::model::{Collection, Provider, ProviderResult, Recognition, Track};
+use crate::shazam::{self, Song};
+use clip::{Clip, Link};
 use soundcloud::SoundCloud;
 use youtube::Youtube;
 
@@ -85,6 +89,57 @@ impl Sources {
         }
     }
 
+    /// Names the music in a short video and finds it among the tracks that can be played.
+    pub async fn recognize(&self, link: &str) -> Result<Recognition> {
+        let song = match self.name_music(link).await {
+            Ok(Some(song)) => song,
+            // A video without sound has nothing to decode.
+            Ok(None) | Err(Error::Decode(_)) => return Ok(Recognition::Unknown),
+            Err(Error::Unavailable(_)) => return Ok(Recognition::Unavailable),
+            Err(Error::Throttled) => return Ok(Recognition::Throttled),
+            Err(Error::Http(err)) if err.status() == Some(StatusCode::TOO_MANY_REQUESTS) => {
+                return Ok(Recognition::Throttled)
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(match self.find_song(&song).await {
+            Some(track) => Recognition::Found { track },
+            None => Recognition::NotPlayable { title: song.title, artist: song.artist },
+        })
+    }
+
+    async fn name_music(&self, link: &str) -> Result<Option<Song>> {
+        let clip = match clip::parse_link(link).ok_or(Error::UnsupportedLink)? {
+            Link::Tiktok(url) => clip::tiktok(&self.http, url).await?,
+            Link::Instagram(url) => clip::instagram(&self.http, url).await?,
+            Link::Youtube(id) => Clip { audio: self.youtube.stream(&id).await?.source, credited: None },
+        };
+        let samples = match listen(&self.http, clip.audio, shazam::SAMPLE_RATE).await {
+            Err(_) if clip.credited.is_some() => Vec::new(),
+            samples => samples?,
+        };
+        shazam::recognize(&self.http, &samples, clip.credited).await
+    }
+
+    /// Looks for the exact recording first, then for the closest one by name. A service that
+    /// fails to answer counts as one that does not have the song.
+    async fn find_song(&self, song: &Song) -> Option<Track> {
+        if let Some(isrc) = &song.isrc {
+            let first = self.youtube.search(isrc).await.unwrap_or_default().into_iter().next();
+            // An unknown code brings up unrelated tracks, and a known one may be transliterated.
+            if let Some(track) = first.filter(|t| is_by_artist(song, t) || song.has_exact_title(&t.title)) {
+                return Some(track);
+            }
+        }
+
+        let query = format!("{} {}", song.artist, song.title);
+        let on_youtube = self.youtube.search(&query).await.unwrap_or_default();
+        if let Some(track) = closest(song, on_youtube) {
+            return Some(track);
+        }
+        closest(song, self.soundcloud.search(&query).await.unwrap_or_default())
+    }
+
     /// Returns a cached stream when one was prefetched and is still valid, resolving otherwise.
     pub async fn stream(&self, track: &Track) -> Result<ResolvedStream> {
         let key = stream_key(track);
@@ -142,6 +197,24 @@ impl Sources {
         lock(&self.spotify_matches).insert(track.id.clone(), best.id.clone());
         Ok(best.id.clone())
     }
+}
+
+/// Uploads on SoundCloud often name the artist only in the title.
+fn is_by_artist(song: &Song, track: &Track) -> bool {
+    track.artists.iter().any(|artist| song.is_by(artist)) || song.is_credited_in(&track.title)
+}
+
+/// Picks any version by the same artist, preferably the plain one. Under an unfamiliar name,
+/// maybe a transliterated one, only the exact title counts.
+fn closest(song: &Song, tracks: Vec<Track>) -> Option<Track> {
+    tracks
+        .into_iter()
+        .map(|track| (is_by_artist(song, &track), song.has_exact_title(&track.title), track))
+        .filter(|(by_artist, exact, track)| *exact || (*by_artist && song.has_title(&track.title)))
+        // Services list the best results first, while `max_by_key` picks the last of equals.
+        .rev()
+        .max_by_key(|(by_artist, exact, _)| (*by_artist, *exact))
+        .map(|(_, _, track)| track)
 }
 
 fn is_fresh(expires: SystemTime) -> bool {
@@ -288,6 +361,89 @@ mod live_import_tests {
     }
 }
 
+#[cfg(test)]
+mod live_recognition_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires network access"]
+    fn names_the_music_in_videos_from_every_service() {
+        let dir = std::env::temp_dir().join("scarpify-live-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources = Sources::new(Client::new(), dir).unwrap();
+        for (link, title) in [
+            ("https://www.tiktok.com/@charlidamelio/video/7722545071563820319", "Angel Of My Dreams"),
+            ("https://www.instagram.com/reel/CDUMkliABpa/", "Womxn"),
+            ("https://www.youtube.com/shorts/1Z7CrCuWfE8", "BAILA LENTO (Super Slowed)"),
+        ] {
+            let recognition = tauri::async_runtime::block_on(sources.recognize(link)).unwrap();
+            println!("{link}: {recognition:?}");
+            assert!(matches!(recognition, Recognition::Found { track } if track.title == title));
+        }
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    fn song(artist: &str, title: &str) -> Song {
+        Song { title: title.into(), artist: artist.into(), isrc: None }
+    }
+
+    /// The artist and title of the closest among tracks given as such pairs.
+    fn choose(song: &Song, tracks: &[(&str, &str)]) -> Option<String> {
+        let tracks = tracks
+            .iter()
+            .map(|(artist, title)| Track {
+                id: String::new(),
+                provider: Provider::Youtube,
+                title: (*title).to_owned(),
+                artists: vec![(*artist).to_owned()],
+                album: None,
+                duration_ms: None,
+                artwork: None,
+                url: None,
+            })
+            .collect();
+        closest(song, tracks).map(|track| format!("{} - {}", track.artists[0], track.title))
+    }
+
+    #[test]
+    fn prefers_the_plain_original() {
+        assert_eq!(
+            choose(
+                &song("JADE", "Angel Of My Dreams"),
+                &[
+                    ("JADE", "Angel Of My Dreams 222 (feat. Lara Raj)"),
+                    ("Bossa Nova Covers", "Angel Of My Dreams"),
+                    ("JADE", "Angel of My Dreams"),
+                    ("JADE", "Angel Of My Dreams"),
+                ],
+            )
+            .as_deref(),
+            Some("JADE - Angel of My Dreams")
+        );
+    }
+
+    #[test]
+    fn accepts_transliterated_artists_and_uploads_named_after_them() {
+        assert_eq!(
+            choose(&song("Okean Elzy", "Обійми"), &[("Океан Ельзи", "Зелені очі"), ("Океан Ельзи", "Обійми")]).as_deref(),
+            Some("Океан Ельзи - Обійми")
+        );
+        assert_eq!(
+            choose(&song("sma$her", "BAILA LENTO"), &[("Tribal Trap", "sma$her - BAILA LENTO (Slowed)")]).as_deref(),
+            Some("Tribal Trap - sma$her - BAILA LENTO (Slowed)")
+        );
+    }
+
+    #[test]
+    fn rejects_other_songs() {
+        assert_eq!(choose(&song("Timeflies", "Sweg"), &[("Timeflies", "Undress Rehearsal")]), None);
+        assert_eq!(choose(&song("Someone", "Go"), &[("Ne-Yo", "Ready To Go"), ("Someone Else", "Gorgeous")]), None);
+    }
+}
 
 #[cfg(test)]
 mod expiry_tests {

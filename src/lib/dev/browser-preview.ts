@@ -7,7 +7,7 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import type { LibrarySnapshot, OutputDevice, ProviderResult, SavedCollection, Track } from "$lib/types";
+import type { LibrarySnapshot, OutputDevice, ProviderResult, Recognition, SavedCollection, Track } from "$lib/types";
 import { version } from "../../../package.json";
 
 interface Fixture {
@@ -35,6 +35,9 @@ function demoTrack(n: number): Track {
 function demoTracks(count: number, offset = 0): Track[] {
   return Array.from({ length: count }, (_, i) => demoTrack(offset + i + 1));
 }
+
+/** Long enough to see the dialog listen. */
+const RECOGNITION_MS = 2500;
 
 const key = (track: Track) => `${track.provider}:${track.id}`;
 let nextId = 1;
@@ -105,6 +108,10 @@ mockIPC(
             tracks: demoTracks(300),
           }),
         });
+      }
+      case "recognize_video": {
+        const recognition: Recognition = { status: "found", track: demoTrack(7) };
+        return new Promise((resolve) => setTimeout(() => resolve(recognition), RECOGNITION_MS));
       }
       case "play":
         setTimeout(() => playerEvent({ kind: "playing", positionMs: 0 }), 120);

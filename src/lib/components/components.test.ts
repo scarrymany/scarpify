@@ -1,7 +1,10 @@
 import { fireEvent, render, screen } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { nav } from "$lib/state/nav.svelte";
+import { search } from "$lib/state/search.svelte";
 import { settings } from "$lib/state/settings.svelte";
-import { flush, makeTrack, makeTracks } from "../../test/fixtures";
+import type { Recognition } from "$lib/types";
+import { flush, makeCollection, makeTrack, makeTracks } from "../../test/fixtures";
 import { invoke } from "../../test/tauri";
 import { library } from "$lib/state/library.svelte";
 import ImportDialog from "./ImportDialog.svelte";
@@ -10,6 +13,8 @@ import ContextMenu from "./ContextMenu.svelte";
 import { menu } from "$lib/state/menu.svelte";
 import PlayPauseIcon from "./PlayPauseIcon.svelte";
 import ProviderBadge from "./ProviderBadge.svelte";
+import ShazamDialog from "./ShazamDialog.svelte";
+import Sidebar from "./Sidebar.svelte";
 import Slider from "./Slider.svelte";
 import TrackList from "./TrackList.svelte";
 
@@ -18,6 +23,10 @@ beforeEach(() => {
   invoke.mockReset();
   invoke.mockResolvedValue(undefined);
 });
+
+async function typeLink(link: string) {
+  await fireEvent.input(screen.getByRole("textbox"), { target: { value: link } });
+}
 
 describe("ProviderBadge", () => {
   it("names the service the track comes from", () => {
@@ -111,11 +120,6 @@ describe("Slider", () => {
 });
 
 describe("ImportDialog", () => {
-  async function typeLink(link: string) {
-    const input = screen.getByRole("textbox");
-    await fireEvent.input(input, { target: { value: link } });
-  }
-
   it("recognizes the service from the link while typing", async () => {
     const { container } = render(ImportDialog, { onclose: () => {} });
     await typeLink("https://soundcloud.com/dabbackwood/sets/crests");
@@ -144,6 +148,107 @@ describe("ImportDialog", () => {
     await flush();
     expect(invoke).toHaveBeenCalledWith("import_playlist", { link: "https://soundcloud.com/dabbackwood/sets/crests" });
     expect(closed).toBe(true);
+  });
+});
+
+describe("ShazamDialog", () => {
+  /** Submits a link to a video that the backend answers with `recognition`. */
+  async function recognize(recognition: Recognition, answers: Record<string, unknown> = {}) {
+    invoke.mockImplementation(async (command) => ({ recognize_video: recognition, ...answers })[command]);
+    const onclose = vi.fn();
+    render(ShazamDialog, { onclose });
+    await typeLink("https://vt.tiktok.com/ZSpmQHBdV/");
+    await fireEvent.click(screen.getByRole("button", { name: "Find the song" }));
+    await flush();
+    return onclose;
+  }
+
+  it.each([
+    ["https://www.tiktok.com/@user/video/7722545071563820319", "TikTok"],
+    ["vt.tiktok.com/ZSpmQHBdV", "TikTok"],
+    ["https://www.instagram.com/reel/CDUMkliABpa/?igsh=1", "Instagram"],
+    ["https://www.instagram.com/some.user/reel/CDUMkliABpa/", "Instagram"],
+    ["https://www.instagram.com/share/BAXNIc1oYv", "Instagram"],
+    ["https://youtube.com/shorts/1Z7CrCuWfE8?si=1", "YouTube Shorts"],
+    ["https://youtu.be/dQw4w9WgXcQ", "YouTube Shorts"],
+  ])("recognizes the service of %s while typing", async (link, service) => {
+    const { container } = render(ShazamDialog, { onclose: () => {} });
+    await typeLink(link);
+    const active = [...container.querySelectorAll(".service:not(.dimmed)")].map((el) => el.textContent?.trim());
+    expect(active).toEqual([service]);
+  });
+
+  it("rejects links without a video without calling the backend", async () => {
+    render(ShazamDialog, { onclose: () => {} });
+    await typeLink("https://www.instagram.com/some.user/");
+    await fireEvent.click(screen.getByRole("button", { name: "Find the song" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Paste a link to a video");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("adds the found song to the chosen playlist and closes", async () => {
+    const track = makeTrack(90);
+    library.collections = [
+      makeCollection("Road trip"),
+      makeCollection("Already there", { tracks: [track] }),
+      makeCollection("Read-only", { origin: "import" }),
+    ];
+    const onclose = await recognize({ status: "found", track });
+    expect(screen.getByRole("dialog", { name: "Track 90" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Already there" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Read-only" })).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Road trip" }));
+    expect(invoke).toHaveBeenCalledWith("playlist_add_tracks", { id: "Road trip", tracks: [track] });
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it("adds the found song to a new playlist", async () => {
+    const track = makeTrack(91);
+    const onclose = await recognize({ status: "found", track }, { playlist_create: makeCollection("fresh") });
+    await fireEvent.click(screen.getByRole("button", { name: "New playlist" }));
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("playlist_add_tracks", { id: "fresh", tracks: [track] });
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it("saves the found song to liked tracks", async () => {
+    const track = makeTrack(92);
+    const onclose = await recognize({ status: "found", track });
+    await fireEvent.click(screen.getByRole("button", { name: "Liked tracks" }));
+    expect(library.isLiked(track)).toBe(true);
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["unknown", "No song was recognized"],
+    ["unavailable", "This video does not open"],
+    ["throttled", "Too many requests"],
+  ] as const)("explains the answer %s and waits for another link", async (status, message) => {
+    const onclose = await recognize({ status });
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("textbox")).toBeEnabled();
+    expect(onclose).not.toHaveBeenCalled();
+  });
+
+  it("offers to search for a song that cannot be played", async () => {
+    const onclose = await recognize({ status: "notPlayable", title: "Sweg", artist: "Timeflies" });
+    await fireEvent.click(screen.getByRole("button", { name: "Search manually" }));
+    expect(search.query).toBe("Timeflies Sweg");
+    expect(nav.current).toEqual({ name: "search" });
+    expect(onclose).toHaveBeenCalledOnce();
+    search.setQuery("");
+  });
+});
+
+describe("Sidebar", () => {
+  it("opens Shazam with the button right above the settings", async () => {
+    const onshazam = vi.fn();
+    render(Sidebar, { onimport: () => {}, onshazam });
+    const button = screen.getByRole("button", { name: "Shazam" });
+    expect(button.nextElementSibling).toHaveTextContent("Settings");
+    await fireEvent.click(button);
+    expect(onshazam).toHaveBeenCalledOnce();
   });
 });
 

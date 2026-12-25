@@ -6,6 +6,7 @@ mod media_session;
 mod mode;
 mod model;
 mod presence;
+mod shazam;
 mod sources;
 #[cfg(windows)]
 mod terminal_host;
@@ -24,7 +25,7 @@ use audio::engine::{AudioEngine, LoadRequest};
 use error::{Error, Result};
 use library::{LegacyLibrary, Library, SavedCollection, Snapshot};
 use mode::{AppDirs, Mode, UiPrefs};
-use model::{ProviderResult, Track};
+use model::{ProviderResult, Recognition, Track};
 use presence::{NowPlaying, Presence};
 use sources::Sources;
 
@@ -62,6 +63,11 @@ async fn import_playlist(link: String, state: State<'_, AppState>) -> Result<Sav
     let link = link.trim();
     let collection = state.sources.import(link).await?;
     state.library.save_import(&collection, link)
+}
+
+#[tauri::command]
+async fn recognize_video(link: String, state: State<'_, AppState>) -> Result<Recognition> {
+    state.sources.recognize(&link).await
 }
 
 #[tauri::command]
@@ -352,6 +358,7 @@ pub fn run() {
             search_soundcloud,
             prefetch,
             import_playlist,
+            recognize_video,
             play,
             pause,
             resume,

@@ -1,28 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SavedCollection } from "$lib/types";
-import { flush, makeTrack } from "../../test/fixtures";
+import { flush, makeCollection, makeTrack } from "../../test/fixtures";
 import { invoke } from "../../test/tauri";
 
 type Library = (typeof import("./library.svelte"))["library"];
 
 let library: Library;
-
-function collection(id: string, pinned = false): SavedCollection {
-  return {
-    id,
-    origin: "user",
-    kind: "playlist",
-    name: id,
-    owner: null,
-    artwork: null,
-    customArtwork: null,
-    provider: null,
-    source: null,
-    createdAt: 0,
-    pinned,
-    tracks: [],
-  };
-}
 
 function calls(command: string): unknown[] {
   return invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
@@ -34,9 +16,10 @@ beforeEach(async () => {
   invoke.mockReset();
   invoke.mockImplementation(async (command: string) => {
     if (command === "library_snapshot" || command === "library_import_legacy") {
-      return { liked: [], recent: [], collections: [collection("a", true), collection("b"), collection("c")] };
+      const collections = [makeCollection("a", { pinned: true }), makeCollection("b"), makeCollection("c")];
+      return { liked: [], recent: [], collections };
     }
-    if (command === "playlist_create") return collection("new");
+    if (command === "playlist_create" || command === "playlist_add_tracks") return makeCollection("new");
     return undefined;
   });
   ({ library } = await import("./library.svelte"));
@@ -78,6 +61,13 @@ describe("library", () => {
     await library.createPlaylist();
     expect(calls("playlist_create")).toEqual([{ name: "My playlist #4" }]);
     expect(library.collection("new")).toBeDefined();
+  });
+
+  it("puts tracks into a playlist created for them", async () => {
+    await library.init();
+    await library.addToNewPlaylist([makeTrack(1)]);
+    expect(calls("playlist_create")).toHaveLength(1);
+    expect(calls("playlist_add_tracks")).toEqual([{ id: "new", tracks: [makeTrack(1)] }]);
   });
 
   it("keeps pinned and unpinned playlists in their own groups when dragged", async () => {

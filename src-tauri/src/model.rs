@@ -43,6 +43,21 @@ pub struct Collection {
     pub tracks: Vec<Track>,
 }
 
+/// What came of listening to a video. The window explains each outcome in its own language,
+/// so only unexpected failures are errors.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum Recognition {
+    Found { track: Track },
+    /// Recognized, but neither YouTube Music nor SoundCloud has it.
+    NotPlayable { title: String, artist: String },
+    Unknown,
+    /// The video is private, deleted or shown only after signing in.
+    Unavailable,
+    /// A service asked to slow down.
+    Throttled,
+}
+
 /// Each provider is searched separately so a slow or failing service never holds back the other.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

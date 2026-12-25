@@ -49,6 +49,7 @@ Measured on the same Windows 11 PC while playing music, summing every process of
 **Library**
 - Your own playlists: create, rename in place, add tracks from the right-click menu, drag to reorder, set a custom cover.
 - Import public playlists and albums from Spotify, SoundCloud and YouTube Music by link. Spotify tracks are matched and played through YouTube Music, without a Spotify account.
+- Find the song from a video: paste a link to a TikTok, a Reel or a YouTube Short, let Shazam name the music and pick a playlist for it.
 - Liked tracks, recently played, pinned playlists. Everything is stored locally in SQLite.
 
 **Interface**
@@ -94,6 +95,7 @@ The installer is not code-signed yet, so Windows SmartScreen may ask for confirm
 | YouTube Music | search through [RustyPipe](https://codeberg.org/ThetaDev/rustypipe), streams through the InnerTube player API |
 | SoundCloud | public `api-v2` with the web client id |
 | Spotify | public embed and oEmbed pages, no login and no audio from Spotify |
+| Shazam | fingerprint of the video's sound, computed the way [SongRec](https://github.com/marin-m/SongRec) does; the sound itself is not sent |
 | Discord | Rich Presence over local IPC |
 
 YouTube and SoundCloud change their internal APIs from time to time. When playback from one of them breaks, the fix is usually a small change in `src-tauri/src/sources`.
@@ -139,7 +141,7 @@ Questions and ideas: open an [issue](https://github.com/scarrymany/scarpify/issu
 
 ## Disclaimer
 
-SCARPIFY is not affiliated with YouTube, Google, SoundCloud, Spotify or Discord. It uses publicly available endpoints the same way their web clients do. Use it in accordance with the terms of the services and the laws of your country.
+SCARPIFY is not affiliated with YouTube, Google, SoundCloud, Spotify, Shazam, TikTok, Instagram or Discord. It uses publicly available endpoints the same way their web clients do. Use it in accordance with the terms of the services and the laws of your country.
 
 ## License
 

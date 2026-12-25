@@ -140,6 +140,15 @@ class Library {
     }
   }
 
+  async addToNewPlaylist(tracks: Track[]): Promise<void> {
+    try {
+      const playlist = await this.createPlaylist();
+      await this.addTracks(playlist.id, tracks);
+    } catch (error) {
+      report(error);
+    }
+  }
+
   removeTrack(id: string, track: Track): void {
     const key = trackKey(track);
     this.#patch(id, { tracks: this.collection(id)?.tracks.filter((t) => trackKey(t) !== key) ?? [] });

@@ -24,19 +24,39 @@ const PLAYLIST_PARAM: &str = "list=";
 const ALBUM_PATH: &str = "/browse/";
 const ALBUM_ID_PREFIX: &str = "MPREb";
 
+struct StreamClient {
+    name: &'static str,
+    id: &'static str,
+    version: &'static str,
+    device_model: &'static str,
+    os_name: &'static str,
+    os_version: &'static str,
+    user_agent: &'static str,
+}
+
 /// The visionOS client returns plain stream URLs that are fully downloadable without
 /// PO tokens or player JS deobfuscation. When YouTube changes this, only these values
 /// need to follow yt-dlp's `INNERTUBE_CLIENTS` table.
-mod stream_client {
-    pub const NAME: &str = "VISIONOS";
-    pub const ID: &str = "101";
-    pub const VERSION: &str = "1.02";
-    pub const DEVICE_MAKE: &str = "Apple";
-    pub const DEVICE_MODEL: &str = "RealityDevice17,1";
-    pub const OS_NAME: &str = "visionOS";
-    pub const OS_VERSION: &str = "26.5.23O471";
-    pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-}
+const VISION_OS: StreamClient = StreamClient {
+    name: "VISIONOS",
+    id: "101",
+    version: "1.02",
+    device_model: "RealityDevice17,1",
+    os_name: "visionOS",
+    os_version: "26.5.23O471",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+};
+/// Opens videos marked as made for kids, many Shorts among them, which visionOS may not play.
+const IOS_PRODUCER: StreamClient = StreamClient {
+    name: "IOS_PRODUCER",
+    id: "92",
+    version: "0.147.945",
+    device_model: "iPhone16,2",
+    os_name: "iPhone",
+    os_version: "18.3.2.22D82",
+    user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+};
+const DEVICE_MAKE: &str = "Apple";
 
 const VISITOR_DATA_MARKER: &str = "\"VISITOR_DATA\":\"";
 const STATUS_OK: &str = "OK";
@@ -153,9 +173,16 @@ impl Youtube {
     }
 
     pub async fn stream(&self, video_id: &str) -> Result<ResolvedStream> {
+        match self.stream_as(&VISION_OS, video_id).await {
+            Err(Error::Unavailable(_)) => self.stream_as(&IOS_PRODUCER, video_id).await,
+            result => result,
+        }
+    }
+
+    async fn stream_as(&self, client: &StreamClient, video_id: &str) -> Result<ResolvedStream> {
         let mut refresh_visitor = false;
         for _ in 0..STREAM_ATTEMPTS {
-            let response = self.player(video_id, refresh_visitor).await?;
+            let response = self.player(client, video_id, refresh_visitor).await?;
             refresh_visitor = true;
 
             let status = response.playability_status;
@@ -170,12 +197,12 @@ impl Youtube {
             let (url, size, gain) = pick_audio(response.streaming_data)?;
             // Some visitor ids land in an experiment that serves only the first megabyte
             // without a PO token. Checking the tail catches it before playback starts.
-            if self.is_fully_served(&url, size).await {
+            if self.is_fully_served(client, &url, size).await {
                 return Ok(ResolvedStream {
                     gain,
                     source: MediaSource::Youtube {
                         url,
-                        user_agent: stream_client::USER_AGENT.to_owned(),
+                        user_agent: client.user_agent.to_owned(),
                         size,
                     },
                     format_hint: "m4a",
@@ -185,29 +212,34 @@ impl Youtube {
         Err(Error::Unavailable("YouTube refused to serve this track, try again later".into()))
     }
 
-    async fn is_fully_served(&self, url: &str, size: u64) -> bool {
+    async fn is_fully_served(&self, client: &StreamClient, url: &str, size: u64) -> bool {
         let start = size.saturating_sub(TAIL_PROBE_BYTES);
         let probe = format!("{url}&range={start}-{}", size.saturating_sub(1));
         self.http
             .get(probe)
-            .header(USER_AGENT, stream_client::USER_AGENT)
+            .header(USER_AGENT, client.user_agent)
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
     }
 
-    async fn player(&self, video_id: &str, refresh_visitor: bool) -> Result<PlayerResponse> {
+    async fn player(
+        &self,
+        client: &StreamClient,
+        video_id: &str,
+        refresh_visitor: bool,
+    ) -> Result<PlayerResponse> {
         let visitor_data = self.visitor_data(refresh_visitor).await?;
         let body = json!({
             "videoId": video_id,
             "context": {
                 "client": {
-                    "clientName": stream_client::NAME,
-                    "clientVersion": stream_client::VERSION,
-                    "deviceMake": stream_client::DEVICE_MAKE,
-                    "deviceModel": stream_client::DEVICE_MODEL,
-                    "osName": stream_client::OS_NAME,
-                    "osVersion": stream_client::OS_VERSION,
+                    "clientName": client.name,
+                    "clientVersion": client.version,
+                    "deviceMake": DEVICE_MAKE,
+                    "deviceModel": client.device_model,
+                    "osName": client.os_name,
+                    "osVersion": client.os_version,
                     "visitorData": visitor_data,
                     "hl": "en",
                     "gl": "US",
@@ -220,10 +252,10 @@ impl Youtube {
         Ok(self
             .http
             .post(PLAYER_URL)
-            .header(USER_AGENT, stream_client::USER_AGENT)
+            .header(USER_AGENT, client.user_agent)
             .header(CONTENT_TYPE, "application/json")
-            .header("X-YouTube-Client-Name", stream_client::ID)
-            .header("X-YouTube-Client-Version", stream_client::VERSION)
+            .header("X-YouTube-Client-Name", client.id)
+            .header("X-YouTube-Client-Version", client.version)
             .header("X-Goog-Visitor-Id", &visitor_data)
             .body(body.to_string())
             .send()

@@ -1,4 +1,4 @@
-import type { Provider, Track } from "$lib/types";
+import type { Provider, SavedCollection, Track } from "$lib/types";
 
 export function makeTrack(n: number, provider: Provider = "youtube", durationMs = 180_000): Track {
   return {
@@ -15,6 +15,24 @@ export function makeTrack(n: number, provider: Provider = "youtube", durationMs 
 
 export function makeTracks(count: number, provider: Provider = "youtube"): Track[] {
   return Array.from({ length: count }, (_, i) => makeTrack(i + 1, provider));
+}
+
+export function makeCollection(id: string, overrides: Partial<SavedCollection> = {}): SavedCollection {
+  return {
+    id,
+    origin: "user",
+    kind: "playlist",
+    name: id,
+    owner: null,
+    artwork: null,
+    customArtwork: null,
+    provider: null,
+    source: null,
+    createdAt: 0,
+    pinned: false,
+    tracks: [],
+    ...overrides,
+  };
 }
 
 /** Lets pending promise callbacks (mocked invokes, `.then` chains) run. */

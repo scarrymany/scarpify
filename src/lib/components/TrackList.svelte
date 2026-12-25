@@ -13,13 +13,11 @@
   import PlayPauseIcon from "./PlayPauseIcon.svelte";
   import ProviderBadge from "./ProviderBadge.svelte";
   import NowPlayingBars from "./NowPlayingBars.svelte";
-  import { errorMessage } from "$lib/api";
   import { format, formatDuration, i18n } from "$lib/i18n/index.svelte";
   import { sortable } from "$lib/sortable";
   import { library } from "$lib/state/library.svelte";
   import { menu, type MenuItem } from "$lib/state/menu.svelte";
   import { player } from "$lib/state/player.svelte";
-  import { toasts } from "$lib/state/toasts.svelte";
   import { trackKey, type Track } from "$lib/types";
 
   interface Props {
@@ -69,20 +67,11 @@
     player.playTracks(tracks, index);
   }
 
-  async function addToNewPlaylist(track: Track) {
-    try {
-      const playlist = await library.createPlaylist();
-      await library.addTracks(playlist.id, [track]);
-    } catch (error) {
-      toasts.error(format(i18n.t.errors.generic, { error: errorMessage(error) }));
-    }
-  }
-
   function trackActions(track: Track): MenuItem[] {
     const t = i18n.t;
     const liked = library.isLiked(track);
     const playlists: MenuItem[] = [
-      { label: t.playlist.newPlaylist, icon: Plus, action: () => void addToNewPlaylist(track) },
+      { label: t.playlist.newPlaylist, icon: Plus, action: () => void library.addToNewPlaylist([track]) },
       ...library.userPlaylists
         .filter((p) => p.id !== playlistId)
         .map((p) => ({ label: p.name, action: () => void library.addTracks(p.id, [track]) })),

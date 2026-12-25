@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 
-use reqwest::header::USER_AGENT;
+use reqwest::header::{HeaderMap, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -372,7 +372,7 @@ fn unavailable() -> Error {
 
 fn resolved(url: String, kind: Kind) -> ResolvedStream {
     let (source, format_hint) = match kind {
-        Kind::Progressive => (MediaSource::Direct { url }, "mp3"),
+        Kind::Progressive => (MediaSource::Direct { url, headers: HeaderMap::new() }, "mp3"),
         Kind::HlsMp3 => (MediaSource::Hls { playlist_url: url }, "mp3"),
         Kind::HlsAac => (MediaSource::Hls { playlist_url: url }, "mp4"),
     };

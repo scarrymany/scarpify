@@ -6,6 +6,7 @@
   import PlayerBar from "$lib/components/PlayerBar.svelte";
   import QueuePanel from "$lib/components/QueuePanel.svelte";
   import ImportDialog from "$lib/components/ImportDialog.svelte";
+  import ShazamDialog from "$lib/components/ShazamDialog.svelte";
   import Toasts from "$lib/components/Toasts.svelte";
   import ContextMenu from "$lib/components/ContextMenu.svelte";
   import ConfirmDialog from "$lib/components/ConfirmDialog.svelte";
@@ -26,6 +27,7 @@
   let titleBar: TitleBar;
   let queueOpen = $state(false);
   let importOpen = $state(false);
+  let shazamOpen = $state(false);
   /** Syncing waits for the terminal's settings to be applied, or it would overwrite them. */
   let handoffDone = $state(false);
 
@@ -111,7 +113,7 @@
 
 <div class="app" class:with-queue={queueOpen} oncontextmenu={(e) => e.preventDefault()} role="presentation">
   <TitleBar bind:this={titleBar} />
-  <Sidebar onimport={() => (importOpen = true)} />
+  <Sidebar onimport={() => (importOpen = true)} onshazam={() => (shazamOpen = true)} />
 
   <main class="main">
     {#key routeKey}
@@ -147,6 +149,10 @@
 
 {#if importOpen}
   <ImportDialog onclose={() => (importOpen = false)} />
+{/if}
+
+{#if shazamOpen}
+  <ShazamDialog onclose={() => (shazamOpen = false)} />
 {/if}
 
 <ContextMenu />

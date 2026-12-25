@@ -18,6 +18,8 @@ pub enum Error {
     Unavailable(String),
     #[error("unsupported link")]
     UnsupportedLink,
+    #[error("too many requests, try again later")]
+    Throttled,
     /// Another track was started before this one finished loading.
     #[error("cancelled")]
     Cancelled,

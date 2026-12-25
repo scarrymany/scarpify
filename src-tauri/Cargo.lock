@@ -4152,6 +4152,7 @@ name = "scarpify"
 version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "discord-rich-presence",
  "futures-util",
  "image",
@@ -4166,6 +4167,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "souvlaki",
+ "symphonia",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -4173,6 +4175,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-width",
+ "uuid 1.27.0",
  "windows-sys 0.61.2",
  "zip",
 ]

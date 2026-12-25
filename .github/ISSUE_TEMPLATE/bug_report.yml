@@ -17,6 +17,7 @@ body:
         - YouTube Music
         - SoundCloud
         - Spotify import
+        - Shazam from a video link
         - Not related to a service
   - type: input
     id: version

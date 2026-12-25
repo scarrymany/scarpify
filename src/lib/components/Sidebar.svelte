@@ -7,6 +7,7 @@
   import MusicNotesPlus from "phosphor-svelte/lib/MusicNotesPlus";
   import Link from "phosphor-svelte/lib/Link";
   import PushPin from "phosphor-svelte/lib/PushPin";
+  import { siShazam } from "simple-icons";
   import Artwork from "./Artwork.svelte";
   import CollectionCover from "./CollectionCover.svelte";
   import ProviderBadge from "./ProviderBadge.svelte";
@@ -22,9 +23,10 @@
 
   interface Props {
     onimport: () => void;
+    onshazam: () => void;
   }
 
-  let { onimport }: Props = $props();
+  let { onimport, onshazam }: Props = $props();
 
   function isCurrent(route: Route): boolean {
     const current = nav.current;
@@ -104,7 +106,11 @@
       </div>
     </div>
 
-    <button class="nav-item settings" class:current={isCurrent({ name: "settings" })} onclick={() => nav.go({ name: "settings" })}>
+    <button class="nav-item shazam" title={i18n.t.shazam.title} onclick={onshazam}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d={siShazam.path} /></svg>
+      {i18n.t.shazam.action}
+    </button>
+    <button class="nav-item" class:current={isCurrent({ name: "settings" })} onclick={() => nav.go({ name: "settings" })}>
       <Gear weight={isCurrent({ name: "settings" }) ? "fill" : "regular"} />
       {i18n.t.nav.settings}
     </button>
@@ -257,7 +263,13 @@
     font-size: 13px;
   }
 
-  .settings {
+  .shazam {
     margin-top: 8px;
+  }
+
+  .shazam svg {
+    width: 22px;
+    height: 22px;
+    fill: var(--shazam);
   }
 </style>

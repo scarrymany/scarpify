@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { LibrarySnapshot, OutputDevice, PlayerEvent, ProviderResult, SavedCollection, Track } from "./types";
+import type {
+  LibrarySnapshot,
+  OutputDevice,
+  PlayerEvent,
+  ProviderResult,
+  Recognition,
+  SavedCollection,
+  Track,
+} from "./types";
 
 const PLAYER_EVENT = "player";
 const TRAY_TOGGLE_EVENT = "tray-toggle";
@@ -10,6 +18,7 @@ export const api = {
   searchYoutube: (query: string) => invoke<ProviderResult>("search_youtube", { query }),
   searchSoundcloud: (query: string) => invoke<ProviderResult>("search_soundcloud", { query }),
   importPlaylist: (link: string) => invoke<SavedCollection>("import_playlist", { link }),
+  recognizeVideo: (link: string) => invoke<Recognition>("recognize_video", { link }),
   prefetch: (track: Track) => invoke<void>("prefetch", { track }),
   play: (track: Track) => invoke<void>("play", { track }),
   pause: () => invoke<void>("pause"),

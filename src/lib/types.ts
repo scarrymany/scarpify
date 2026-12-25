@@ -49,6 +49,13 @@ export interface ProviderResult {
   error: string | null;
 }
 
+/** What came of listening to a video for its music. */
+export type Recognition =
+  | { status: "found"; track: Track }
+  /** Named, but neither YouTube Music nor SoundCloud has it. */
+  | { status: "notPlayable"; title: string; artist: string }
+  | { status: "unknown" | "unavailable" | "throttled" };
+
 export type PlayerEvent =
   | { kind: "playing"; positionMs: number }
   | { kind: "paused"; positionMs: number }

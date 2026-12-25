@@ -92,6 +92,20 @@
     "invalid": "Paste a link to a playlist or album from Spotify, SoundCloud or YouTube Music.",
     "done": "Imported “{name}”"
   },
+  "shazam": {
+    "action": "Shazam",
+    "title": "Find a song from a video",
+    "body": "Paste a link to a video from TikTok, Instagram Reels or YouTube Shorts. SCARPIFY listens to it and names the song with Shazam.",
+    "submit": "Find the song",
+    "working": "Listening…",
+    "invalid": "Paste a link to a video from TikTok, Instagram or YouTube.",
+    "unknown": "No song was recognized in this video. It may be too quiet or covered by speech.",
+    "unavailable": "This video does not open. It may be deleted, private or shown only after signing in.",
+    "throttled": "Too many requests in a row. Wait a minute and try again.",
+    "notPlayable": "Neither YouTube Music nor SoundCloud has this song, so it cannot be added to a playlist.",
+    "searchManually": "Search manually",
+    "another": "Another link"
+  },
   "player": {
     "play": "Play",
     "pause": "Pause",

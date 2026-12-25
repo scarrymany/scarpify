@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
-use reqwest::header::{CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, ORIGIN, RANGE, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode, Url};
 
 /// Small enough for a fast start, large enough to keep the request count low.
@@ -23,8 +23,8 @@ const HLS_PARALLEL_SEGMENTS: usize = 6;
 
 #[derive(Debug, Clone)]
 pub enum MediaSource {
-    /// A single file that supports HTTP range requests.
-    Direct { url: String },
+    /// A single file that supports HTTP range requests, with the headers its server insists on.
+    Direct { url: String, headers: HeaderMap },
     /// A googlevideo stream: it rejects the Range header and expects a `range` query parameter.
     Youtube {
         url: String,
@@ -38,7 +38,7 @@ pub enum MediaSource {
 impl MediaSource {
     pub fn url(&self) -> &str {
         match self {
-            Self::Direct { url } | Self::Youtube { url, .. } => url,
+            Self::Direct { url, .. } | Self::Youtube { url, .. } => url,
             Self::Hls { playlist_url } => playlist_url,
         }
     }
@@ -188,6 +188,17 @@ impl Seek for StreamReader {
     }
 }
 
+/// Lets the recognizer demux a stream with Symphonia directly, without going through rodio.
+impl symphonia::core::io::MediaSource for StreamReader {
+    fn is_seekable(&self) -> bool {
+        self.buffer.total_len().is_some()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.buffer.total_len()
+    }
+}
+
 /// Signed CDN URLs are long and expose tokens; the message keeps only what went wrong.
 fn describe(err: reqwest::Error) -> String {
     err.without_url().to_string()
@@ -195,7 +206,7 @@ fn describe(err: reqwest::Error) -> String {
 
 pub async fn download(http: Client, source: MediaSource, buffer: Arc<StreamBuffer>) {
     let result = match source {
-        MediaSource::Direct { url } => download_ranged(&http, &url, &buffer).await,
+        MediaSource::Direct { url, headers } => download_ranged(&http, &url, &headers, &buffer).await,
         MediaSource::Youtube {
             url,
             user_agent,
@@ -206,7 +217,12 @@ pub async fn download(http: Client, source: MediaSource, buffer: Arc<StreamBuffe
     buffer.finish(result.err());
 }
 
-async fn download_ranged(http: &Client, url: &str, buffer: &StreamBuffer) -> Result<(), String> {
+async fn download_ranged(
+    http: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    buffer: &StreamBuffer,
+) -> Result<(), String> {
     let mut offset = 0u64;
     let mut attempt = 0;
 
@@ -217,6 +233,7 @@ async fn download_ranged(http: &Client, url: &str, buffer: &StreamBuffer) -> Res
 
         let request = http
             .get(url)
+            .headers(headers.clone())
             .header(RANGE, format!("bytes={}-{}", offset, offset + CHUNK_SIZE - 1));
 
         match fetch_range(request, offset, buffer).await {

@@ -28,6 +28,8 @@
   --youtube: #ff0033;
   --soundcloud: #ff5500;
   --spotify: #1ed760;
+  --instagram: #ff0069;
+  --shazam: #0088ff;
 }
 
 :root[data-theme="dark"] {
