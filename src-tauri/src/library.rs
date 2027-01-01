@@ -62,7 +62,7 @@ pub enum Origin {
     User,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCollection {
     pub id: String,
@@ -79,7 +79,7 @@ pub struct SavedCollection {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub liked: Vec<Track>,
@@ -361,6 +361,149 @@ impl Library {
         Ok(())
     }
 
+    /// Adds liked tracks, recent history and playlists from another device.
+    ///
+    /// Existing likes stay. A playlist with the same id is kept: missing tracks are
+    /// appended and its name is not replaced. The same imported link is matched even
+    /// when the id differs, and its tracks are merged the same way. A user playlist
+    /// with a new id is copied only when this library does not already have the same
+    /// name and track order. A custom cover is stored when the local playlist has none.
+    pub fn merge_snapshot(&self, incoming: &Snapshot) -> Result<()> {
+        for track in incoming.liked.iter().rev() {
+            self.set_liked(track, true)?;
+        }
+        for track in incoming.recent.iter().rev() {
+            self.mark_played(track)?;
+        }
+
+        let mut known_user: Vec<(String, String)> = self
+            .snapshot()?
+            .collections
+            .into_iter()
+            .filter(|collection| collection.origin == Origin::User)
+            .map(|collection| (collection.name, track_signature(&collection.tracks)))
+            .collect();
+
+        for collection in &incoming.collections {
+            if collection.name.trim().is_empty() {
+                continue;
+            }
+            if let Some(id) = self.merge_target(collection)? {
+                self.merge_into(&id, collection)?;
+                continue;
+            }
+            if collection.source.as_deref().filter(|source| !source.is_empty()).is_none() {
+                let signature = track_signature(&collection.tracks);
+                if known_user.iter().any(|(name, known)| name == &collection.name && known == &signature) {
+                    continue;
+                }
+                known_user.push((collection.name.clone(), signature));
+            }
+            self.insert_incoming(collection)?;
+        }
+        Ok(())
+    }
+
+    /// Same id first, then the imported link. Those are the identities shared across devices.
+    fn merge_target(&self, collection: &SavedCollection) -> Result<Option<String>> {
+        let db = self.lock();
+        if !collection.id.is_empty() {
+            let by_id: Option<String> = db
+                .query_row("SELECT id FROM collections WHERE id = ?1", params![collection.id], |row| row.get(0))
+                .optional()?;
+            if by_id.is_some() {
+                return Ok(by_id);
+            }
+        }
+        if let Some(source) = collection.source.as_deref().filter(|source| !source.is_empty()) {
+            return db
+                .query_row("SELECT id FROM collections WHERE source = ?1", params![source], |row| row.get(0))
+                .optional()
+                .map_err(Into::into);
+        }
+        Ok(None)
+    }
+
+    /// Appends tracks the playlist does not already have. Name and existing tracks stay.
+    fn merge_into(&self, id: &str, collection: &SavedCollection) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        append_missing(&tx, id, &collection.tracks)?;
+        if let Some(cover) = collection.custom_artwork.as_deref().filter(|cover| !cover.is_empty()) {
+            tx.execute(
+                "UPDATE collections SET custom_artwork = ?2 WHERE id = ?1 AND (custom_artwork IS NULL OR custom_artwork = '')",
+                params![id, cover],
+            )?;
+        }
+        if let Some(artwork) = collection.artwork.as_deref().filter(|artwork| !artwork.is_empty()) {
+            tx.execute(
+                "UPDATE collections SET artwork = ?2 WHERE id = ?1 AND (artwork IS NULL OR artwork = '')",
+                params![id, artwork],
+            )?;
+        }
+        if collection.pinned {
+            tx.execute("UPDATE collections SET pinned = 1 WHERE id = ?1", params![id])?;
+        }
+        if let Some(source) = collection.source.as_deref().filter(|source| !source.is_empty()) {
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE source = ?1 AND id <> ?2)",
+                params![source, id],
+                |row| row.get(0),
+            )?;
+            if !taken {
+                let provider = collection.provider.as_ref().map(enum_text);
+                tx.execute(
+                    "UPDATE collections SET source = COALESCE(source, ?2), provider = COALESCE(provider, ?3) WHERE id = ?1",
+                    params![id, source, provider],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stores a playlist that this library does not have yet, keeping the sender's id.
+    fn insert_incoming(&self, collection: &SavedCollection) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let id = if collection.id.is_empty() { new_id() } else { collection.id.clone() };
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            tx.commit()?;
+            drop(db);
+            return self.merge_into(&id, collection);
+        }
+        let source = collection.source.as_deref().filter(|source| !source.is_empty());
+        let top = top_sort_order(&tx)?;
+        let provider = collection.provider.as_ref().map(enum_text);
+        tx.execute(
+            "INSERT INTO collections
+                (id, origin, kind, name, owner, artwork, custom_artwork, provider, source, created_at, pinned, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                enum_text(&collection.origin),
+                enum_text(&collection.kind),
+                collection.name,
+                collection.owner,
+                collection.artwork,
+                collection.custom_artwork,
+                provider,
+                source,
+                if collection.created_at > 0 { collection.created_at } else { now_ms() },
+                collection.pinned,
+                top,
+            ],
+        )?;
+        append_missing(&tx, &id, &collection.tracks)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Imports the browser-storage library of older builds; safe to run more than once.
     pub fn import_legacy(&self, legacy: &LegacyLibrary) -> Result<()> {
         let mut db = self.lock();
@@ -476,6 +619,31 @@ fn upsert_track(tx: &Transaction, track: &Track) -> Result<String> {
     Ok(key)
 }
 
+fn append_missing(tx: &Transaction, id: &str, tracks: &[Track]) -> Result<()> {
+    let mut present: Vec<String> = tx
+        .prepare("SELECT track_key FROM collection_tracks WHERE collection_id = ?1")?
+        .query_map(params![id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position) + 1, 0) FROM collection_tracks WHERE collection_id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    for track in tracks {
+        let key = upsert_track(tx, track)?;
+        if present.iter().any(|known| known == &key) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO collection_tracks (collection_id, position, track_key) VALUES (?1, ?2, ?3)",
+            params![id, next, key],
+        )?;
+        present.push(key);
+        next += 1;
+    }
+    Ok(())
+}
+
 fn replace_tracks(tx: &Transaction, id: &str, tracks: &[Track]) -> Result<()> {
     let keys = tracks
         .iter()
@@ -528,6 +696,10 @@ fn expect_one(changed: usize) -> Result<()> {
 /// Same key the interface uses, so both sides agree on track identity.
 fn track_key(track: &Track) -> String {
     format!("{}:{}", enum_text(&track.provider), track.id)
+}
+
+fn track_signature(tracks: &[Track]) -> String {
+    tracks.iter().map(track_key).collect::<Vec<_>>().join("\n")
 }
 
 /// Serde's lowercase name of a unit enum variant, as stored in text columns.
@@ -628,6 +800,7 @@ mod tests {
             artwork: Some("https://cover".into()),
             provider: Provider::Spotify,
             tracks: vec![track(1)],
+            url: None,
         };
         let first = library.save_import(&collection, "link").unwrap();
         library.set_cover(&first.id, Some("data:custom")).unwrap();
@@ -650,6 +823,7 @@ mod tests {
             artwork: None,
             provider: Provider::Spotify,
             tracks: vec![track(1), track(2), track(3)],
+            url: None,
         };
         let id = library.save_import(&collection, "link").unwrap().id;
 
@@ -720,6 +894,165 @@ mod tests {
         assert_eq!(snapshot.collections.len(), 1);
         assert_eq!(snapshot.collections[0].origin, Origin::Import);
         assert_eq!(titles(&snapshot.collections[0]), ["Track 3"]);
+    }
+
+    #[test]
+    fn merging_a_handoff_keeps_local_data_and_copies_new_playlists() {
+        let library = Library::in_memory().unwrap();
+        library.set_liked(&track(1), true).unwrap();
+        let mine = library.create_playlist("Mine").unwrap();
+        library.add_tracks(&mine.id, &[track(1)]).unwrap();
+
+        let incoming = Snapshot {
+            liked: vec![track(2), track(1)],
+            recent: vec![track(3)],
+            collections: vec![
+                SavedCollection {
+                    id: "remote-mine".into(),
+                    origin: Origin::User,
+                    kind: CollectionKind::Playlist,
+                    name: "Mine".into(),
+                    owner: None,
+                    artwork: None,
+                    custom_artwork: None,
+                    provider: None,
+                    source: None,
+                    created_at: 1,
+                    pinned: false,
+                    tracks: vec![track(1)],
+                },
+                SavedCollection {
+                    id: "remote-pc".into(),
+                    origin: Origin::User,
+                    kind: CollectionKind::Playlist,
+                    name: "From PC".into(),
+                    owner: None,
+                    artwork: None,
+                    custom_artwork: Some("data:cover".into()),
+                    provider: None,
+                    source: None,
+                    created_at: 2,
+                    pinned: true,
+                    tracks: vec![track(4)],
+                },
+                SavedCollection {
+                    id: "remote-import".into(),
+                    origin: Origin::Import,
+                    kind: CollectionKind::Playlist,
+                    name: "Hits".into(),
+                    owner: None,
+                    artwork: None,
+                    custom_artwork: None,
+                    provider: Some(Provider::Spotify),
+                    source: Some("spotify:playlist:abc".into()),
+                    created_at: 3,
+                    pinned: false,
+                    tracks: vec![track(5)],
+                },
+            ],
+        };
+        library.merge_snapshot(&incoming).unwrap();
+        library.merge_snapshot(&incoming).unwrap();
+
+        let snapshot = library.snapshot().unwrap();
+        let titles: Vec<_> = snapshot.liked.iter().map(|track| track.title.as_str()).collect();
+        assert!(titles.contains(&"Track 1") && titles.contains(&"Track 2"));
+        assert_eq!(snapshot.collections.len(), 3, "the duplicate user playlist is not copied twice");
+        assert!(snapshot.collections.iter().any(|collection| {
+            collection.name == "From PC" && collection.pinned && collection.custom_artwork.as_deref() == Some("data:cover")
+        }));
+        let imported = snapshot
+            .collections
+            .iter()
+            .find(|collection| collection.source.as_deref() == Some("spotify:playlist:abc"))
+            .unwrap();
+        assert_eq!(titles_of(imported), ["Track 5"]);
+    }
+
+    #[test]
+    fn merging_the_same_playlist_id_appends_tracks_and_keeps_the_local_name() {
+        let library = Library::in_memory().unwrap();
+        let local = library.create_playlist("HUY").unwrap();
+        library.add_tracks(&local.id, &[track(1)]).unwrap();
+
+        let incoming = Snapshot {
+            liked: vec![track(6)],
+            recent: Vec::new(),
+            collections: vec![SavedCollection {
+                id: local.id.clone(),
+                origin: Origin::User,
+                kind: CollectionKind::Playlist,
+                name: "Renamed on the phone".into(),
+                owner: None,
+                artwork: None,
+                custom_artwork: Some("data:cover".into()),
+                provider: None,
+                source: None,
+                created_at: 1,
+                pinned: false,
+                tracks: vec![track(1), track(2)],
+            }],
+        };
+        library.merge_snapshot(&incoming).unwrap();
+        library.merge_snapshot(&incoming).unwrap();
+
+        let snapshot = library.snapshot().unwrap();
+        assert_eq!(snapshot.collections.len(), 1);
+        let playlist = &snapshot.collections[0];
+        assert_eq!(playlist.id, local.id);
+        assert_eq!(playlist.name, "HUY");
+        assert_eq!(titles_of(playlist), ["Track 1", "Track 2"]);
+        assert_eq!(playlist.custom_artwork.as_deref(), Some("data:cover"));
+        assert_eq!(snapshot.liked.len(), 1);
+    }
+
+    #[test]
+    fn merging_an_imported_link_keeps_local_tracks_and_adds_the_missing_ones() {
+        let library = Library::in_memory().unwrap();
+        let saved = library
+            .save_import(
+                &Collection {
+                    kind: CollectionKind::Playlist,
+                    name: "UwU and who?".into(),
+                    owner: None,
+                    artwork: Some("https://cover".into()),
+                    provider: Provider::Spotify,
+                    tracks: vec![track(1)],
+                    url: None,
+                },
+                "https://open.spotify.com/playlist/uwu",
+            )
+            .unwrap();
+
+        let incoming = Snapshot {
+            liked: Vec::new(),
+            recent: Vec::new(),
+            collections: vec![SavedCollection {
+                id: "phone-copy".into(),
+                origin: Origin::Import,
+                kind: CollectionKind::Playlist,
+                name: "UwU and who?".into(),
+                owner: None,
+                artwork: Some("https://cover".into()),
+                custom_artwork: None,
+                provider: Some(Provider::Spotify),
+                source: Some("https://open.spotify.com/playlist/uwu".into()),
+                created_at: 4,
+                pinned: false,
+                tracks: vec![track(2), track(1)],
+            }],
+        };
+        library.merge_snapshot(&incoming).unwrap();
+
+        let snapshot = library.snapshot().unwrap();
+        assert_eq!(snapshot.collections.len(), 1);
+        let playlist = &snapshot.collections[0];
+        assert_eq!(playlist.id, saved.id);
+        assert_eq!(titles_of(playlist), ["Track 1", "Track 2"]);
+    }
+
+    fn titles_of(collection: &SavedCollection) -> Vec<&str> {
+        collection.tracks.iter().map(|track| track.title.as_str()).collect()
     }
 }
 

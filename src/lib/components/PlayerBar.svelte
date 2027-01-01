@@ -5,6 +5,8 @@
   import Repeat from "phosphor-svelte/lib/Repeat";
   import RepeatOnce from "phosphor-svelte/lib/RepeatOnce";
   import Queue from "phosphor-svelte/lib/Queue";
+  import Broadcast from "phosphor-svelte/lib/Broadcast";
+  import TextAa from "phosphor-svelte/lib/TextAa";
   import SpeakerHigh from "phosphor-svelte/lib/SpeakerHigh";
   import SpeakerLow from "phosphor-svelte/lib/SpeakerLow";
   import SpeakerSlash from "phosphor-svelte/lib/SpeakerSlash";
@@ -15,7 +17,8 @@
   import Slider from "./Slider.svelte";
   import { formatDuration, i18n } from "$lib/i18n/index.svelte";
   import { player } from "$lib/state/player.svelte";
-
+  import { settings } from "$lib/state/settings.svelte";
+  import { ui } from "$lib/state/ui.svelte";
   interface Props {
     queueOpen: boolean;
     ontogglequeue: () => void;
@@ -105,6 +108,28 @@
   </div>
 
   <div class="extras">
+    <button
+      class="icon-button"
+      aria-pressed={settings.autoMode}
+      aria-label={i18n.t.player.auto}
+      title={i18n.t.player.auto}
+      onclick={() => {
+        settings.autoMode = !settings.autoMode;
+        settings.persist();
+        if (settings.autoMode) player.extendRadio();
+      }}
+    >
+      <Broadcast />
+    </button>
+    <button
+      class="icon-button"
+      aria-label={i18n.t.lyrics.open}
+      title={i18n.t.lyrics.open}
+      disabled={!track}
+      onclick={() => (ui.lyricsOpen = true)}
+    >
+      <TextAa />
+    </button>
     <button
       class="icon-button"
       aria-pressed={queueOpen}
@@ -241,5 +266,17 @@
   .volume {
     display: flex;
     width: 112px;
+  }
+  @media (max-width: 900px) {
+    .playerbar { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 58px 94px; gap: 0 8px; padding: 4px; }
+    .now { gap: 8px; }
+    .now :global(.artwork) { width: 44px !important; height: 44px !important; }
+    .meta :global(.provider) { display: none; }
+    .center { grid-column: 1 / -1; grid-row: 2; width: 100%; gap: 4px; }
+    .controls { gap: 12px; }
+    .main-button { width: 44px; height: 44px; }
+    .extras { grid-column: 2; grid-row: 1; gap: 0; }
+    .volume { display: none; }
+    .time { min-width: 34px; }
   }
 </style>

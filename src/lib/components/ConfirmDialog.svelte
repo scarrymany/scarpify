@@ -48,16 +48,11 @@
   }
 
   .dialog {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    z-index: var(--layer-dialog);
-    width: min(420px, calc(100vw - 32px));
+    --dialog-width: 420px;
     padding: 24px;
     border-radius: var(--radius-panel);
     background: var(--surface-raised);
     box-shadow: var(--shadow);
-    translate: -50% -50%;
   }
 
   h2 {

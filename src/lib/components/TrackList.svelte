@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DotsThree from "phosphor-svelte/lib/DotsThree";
   import ListPlus from "phosphor-svelte/lib/ListPlus";
   import Clock from "phosphor-svelte/lib/Clock";
   import Queue from "phosphor-svelte/lib/Queue";
@@ -6,6 +7,7 @@
   import Heart from "phosphor-svelte/lib/Heart";
   import Trash from "phosphor-svelte/lib/Trash";
   import ArrowSquareOut from "phosphor-svelte/lib/ArrowSquareOut";
+  import MagnifyingGlass from "phosphor-svelte/lib/MagnifyingGlass";
   import MusicNotesPlus from "phosphor-svelte/lib/MusicNotesPlus";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import Artwork from "./Artwork.svelte";
@@ -17,6 +19,7 @@
   import { sortable } from "$lib/sortable";
   import { library } from "$lib/state/library.svelte";
   import { menu, type MenuItem } from "$lib/state/menu.svelte";
+  import { nav } from "$lib/state/nav.svelte";
   import { player } from "$lib/state/player.svelte";
   import { trackKey, type Track } from "$lib/types";
 
@@ -79,8 +82,20 @@
     const items: MenuItem[] = [
       { label: t.track.addToQueue, icon: Queue, action: () => player.enqueue(track) },
       { label: t.playlist.addTo, icon: MusicNotesPlus, submenu: playlists },
+      {
+        label: t.track.findInPlaylists,
+        icon: MagnifyingGlass,
+        action: () => nav.go({ name: "track-playlists", track }),
+      },
       { label: liked ? t.track.unlike : t.track.like, icon: Heart, action: () => library.toggleLike(track) },
     ];
+    if (onmove) {
+      const index = tracks.indexOf(track);
+      if (index > 0) items.push({ label: t.track.moveUp, action: () => onmove(index, index - 1) });
+      if (index >= 0 && index < tracks.length - 1) {
+        items.push({ label: t.track.moveDown, action: () => onmove(index, index + 1) });
+      }
+    }
     if (onremove) {
       items.push({ label: t.playlist.removeFrom, icon: Trash, danger: true, action: () => onremove(track) });
     }
@@ -155,6 +170,14 @@
 
       <span class="duration">
         <button
+          class="icon-button touch-menu"
+          aria-label={i18n.t.track.actions}
+          title={i18n.t.track.actions}
+          onclick={(e) => menu.showAt(e.currentTarget, trackActions(track))}
+        >
+          <DotsThree />
+        </button>
+        <button
           class="icon-button hover-only"
           aria-label={i18n.t.track.addToQueue}
           title={i18n.t.track.addToQueue}
@@ -173,13 +196,13 @@
 
 <style>
   .list {
-    --columns: 40px minmax(240px, 5fr) minmax(120px, 3fr) 152px;
+    --columns: 40px minmax(240px, 5fr) minmax(120px, 3fr) 188px;
     display: flex;
     flex-direction: column;
   }
 
   .list.no-album {
-    --columns: 40px minmax(240px, 1fr) 152px;
+    --columns: 40px minmax(240px, 1fr) 188px;
   }
 
   .row {
@@ -301,5 +324,30 @@
 
   .like-slot {
     display: inline-grid;
+  }
+  .touch-menu {
+    display: grid;
+    opacity: 0;
+  }
+
+  .row:hover .touch-menu,
+  .touch-menu:focus-visible {
+    opacity: 1;
+  }
+
+  @media (max-width: 900px) {
+    .list, .list.no-album { --columns: 36px minmax(0, 1fr) 44px; }
+    .row { gap: 6px; padding: 4px; }
+    .album, .duration .time, .duration .hover-only, .duration .like-slot { display: none; }
+    .touch-menu { display: grid; opacity: 1; }
+    .row-play { opacity: 1; }
+    .number, .bars { visibility: hidden; }
+    .main { gap: 8px; min-width: 0; }
+    .header { display: none; }
+  }
+  @media (pointer: coarse) {
+    .row-play { opacity: 1; }
+    .number, .bars { visibility: hidden; }
+    .touch-menu { display: grid; opacity: 1; }
   }
 </style>

@@ -1,6 +1,6 @@
 import { api, errorMessage } from "$lib/api";
 import { format, i18n } from "$lib/i18n/index.svelte";
-import { trackKey, type LibrarySnapshot, type SavedCollection, type Track } from "$lib/types";
+import { trackKey, type LibrarySnapshot, type ReleaseDetails, type SavedCollection, type Track } from "$lib/types";
 import { toasts } from "./toasts.svelte";
 
 const RECENT_LIMIT = 24;
@@ -82,8 +82,19 @@ class Library {
     return this.collections.find((c) => c.id === id);
   }
 
+  findBySource(source: string): SavedCollection | undefined {
+    const trimmed = source.trim();
+    return this.collections.find((c) => c.source === trimmed);
+  }
+
   async importPlaylist(link: string): Promise<SavedCollection> {
     const saved = await api.importPlaylist(link);
+    this.#upsert(saved);
+    return saved;
+  }
+
+  async saveRelease(release: ReleaseDetails, source: string): Promise<SavedCollection> {
+    const saved = await api.saveRelease(release, source);
     this.#upsert(saved);
     return saved;
   }
@@ -162,6 +173,11 @@ class Library {
     tracks.splice(to, 0, moved);
     this.#patch(id, { tracks });
     this.#persist(api.moveInPlaylist(id, from, to));
+  }
+
+  /** Replaces the on-screen library after a handoff merge. */
+  applySnapshot(snapshot: LibrarySnapshot): void {
+    this.#apply(snapshot);
   }
 
   #apply(snapshot: LibrarySnapshot): void {

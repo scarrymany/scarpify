@@ -53,7 +53,7 @@ class Search {
 
     for (const provider of SEARCH_PROVIDERS) {
       searchers[provider](query)
-        .catch((error): ProviderResult => ({ tracks: [], error: errorMessage(error) }))
+        .catch((error): ProviderResult => ({ tracks: [], artists: [], playlists: [], error: errorMessage(error) }))
         .then((result) => {
           if (requestId !== this.#requestId) return;
           if (this.resultsFor !== query) {

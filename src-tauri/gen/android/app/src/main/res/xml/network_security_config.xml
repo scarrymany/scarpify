@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The WebView only speaks cleartext for the one-time LAN handoff. YouTube and
+     SoundCloud stay HTTPS inside the Rust backend. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

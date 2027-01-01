@@ -3,7 +3,7 @@ pub mod soundcloud;
 pub mod spotify;
 pub mod youtube;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use reqwest::{Client, StatusCode};
 use crate::audio::listen::listen;
 use crate::audio::stream::MediaSource;
 use crate::error::{Error, Result};
-use crate::model::{Collection, Provider, ProviderResult, Recognition, Track};
+use crate::model::{ArtistPage, Collection, PlaylistProviderResult, PlaylistSummary, Provider, ProviderResult, Recognition, Track};
 use crate::shazam::{self, Song};
 use clip::{Clip, Link};
 use soundcloud::SoundCloud;
@@ -52,6 +52,10 @@ pub struct Sources {
 }
 
 impl Sources {
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
     pub fn new(http: Client, storage_dir: PathBuf) -> Result<Self> {
         Ok(Self {
             youtube: Youtube::new(http.clone(), storage_dir)?,
@@ -64,19 +68,190 @@ impl Sources {
 
     /// Fetches per-session tokens up front so the first search and play are not slower.
     pub async fn warm_up(&self) {
+        if cfg!(feature = "smoke-test") { return; }
         let _ = tokio::join!(self.youtube.warm_up(), self.soundcloud.warm_up());
     }
 
     pub async fn search_youtube(&self, query: &str) -> ProviderResult {
-        self.youtube.search(query).await.into()
+        #[cfg(feature = "smoke-test")]
+        if !query.is_empty() {
+            return ProviderResult {
+                tracks: crate::fixtures::tracks(),
+                artists: vec![],
+                playlists: vec![],
+                error: None,
+            };
+        }
+        let (tracks, artists, playlists) = tokio::join!(
+            self.youtube.search(query),
+            self.youtube.search_artists(query),
+            self.youtube.search_playlists(query),
+        );
+        ProviderResult {
+            tracks: tracks.as_ref().cloned().unwrap_or_default(),
+            artists: artists.unwrap_or_default(),
+            playlists: playlists.unwrap_or_default(),
+            error: tracks.err().map(|err| err.to_string()),
+        }
     }
 
     pub async fn search_soundcloud(&self, query: &str) -> ProviderResult {
-        self.soundcloud.search(query).await.into()
+        if cfg!(feature = "smoke-test") {
+            return ProviderResult { tracks: vec![], artists: vec![], playlists: vec![], error: None };
+        }
+        let (tracks, artists, playlists) = tokio::join!(
+            self.soundcloud.search(query),
+            self.soundcloud.search_artists(query),
+            self.soundcloud.search_playlists(query),
+        );
+        ProviderResult {
+            tracks: tracks.as_ref().cloned().unwrap_or_default(),
+            artists: artists.unwrap_or_default(),
+            playlists: playlists.unwrap_or_default(),
+            error: tracks.err().map(|err| err.to_string()),
+        }
+    }
+
+    pub async fn artist(&self, provider: Provider, id: &str) -> Result<ArtistPage> {
+        #[cfg(feature = "smoke-test")]
+        if !id.is_empty() {
+            let tracks = crate::fixtures::tracks();
+            return Ok(ArtistPage {
+                artist: crate::model::Artist {
+                    id: id.into(),
+                    provider,
+                    name: "Offline artist".into(),
+                    artwork: None,
+                },
+                header: None,
+                description: None,
+                popular: tracks.clone(),
+                songs: tracks,
+                releases: vec![],
+                featuring: vec![],
+                similar: vec![],
+            });
+        }
+        match provider {
+            Provider::Youtube => self.youtube.artist(id).await,
+            Provider::Soundcloud => self.soundcloud.artist(id).await,
+            Provider::Spotify => Err(Error::UnsupportedLink),
+        }
+    }
+
+    pub async fn release(&self, provider: Provider, id: &str) -> Result<Collection> {
+        #[cfg(feature = "smoke-test")]
+        if !id.is_empty() { return Ok(crate::fixtures::collection()); }
+        match provider {
+            Provider::Youtube if id.starts_with("MPREb") => {
+                self.youtube.import(&format!("https://music.youtube.com/browse/{id}")).await
+            }
+            Provider::Youtube => {
+                self.youtube.import(&format!("https://music.youtube.com/playlist?list={id}")).await
+            }
+            Provider::Soundcloud => self.soundcloud.playlist(id).await,
+            Provider::Spotify => Err(Error::UnsupportedLink),
+        }
+    }
+
+    /// Finds YouTube Music playlists associated with `track` by artist and title.
+    pub async fn track_playlists_youtube(&self, track: &Track) -> PlaylistProviderResult {
+        if cfg!(feature = "smoke-test") {
+            return PlaylistProviderResult { playlists: vec![], error: None };
+        }
+        let query = track_playlist_query(track);
+        if query.is_empty() {
+            return PlaylistProviderResult { playlists: vec![], error: None };
+        }
+        match self.youtube.search_playlists(&query).await {
+            Ok(list) if !list.is_empty() => PlaylistProviderResult { playlists: list, error: None },
+            Ok(_) => {
+                let title = track.title.trim();
+                if title.is_empty() || title == query {
+                    return PlaylistProviderResult { playlists: vec![], error: None };
+                }
+                match self.youtube.search_playlists(title).await {
+                    Ok(playlists) => PlaylistProviderResult { playlists, error: None },
+                    Err(err) => PlaylistProviderResult { playlists: vec![], error: Some(err.to_string()) },
+                }
+            }
+            Err(err) => PlaylistProviderResult { playlists: vec![], error: Some(err.to_string()) },
+        }
+    }
+
+    /// Finds SoundCloud playlists containing `track` via `/tracks/{id}/playlists_without_albums`
+    /// (matching cross-provider tracks first), supplemented with playlist search results.
+    pub async fn track_playlists_soundcloud(&self, track: &Track) -> PlaylistProviderResult {
+        if cfg!(feature = "smoke-test") {
+            return PlaylistProviderResult { playlists: vec![], error: None };
+        }
+        let query = track_playlist_query(track);
+        let (exact_res, search_res) = if track.provider == Provider::Soundcloud {
+            tokio::join!(
+                self.soundcloud.track_playlists(&track.id),
+                async {
+                    if query.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.soundcloud.search_playlists(&query).await
+                    }
+                }
+            )
+        } else if query.is_empty() {
+            (Ok(Vec::new()), Ok(Vec::new()))
+        } else {
+            let (matched, searched) = tokio::join!(
+                self.match_on_soundcloud(track, &query),
+                self.soundcloud.search_playlists(&query),
+            );
+            let exact = match matched {
+                Some(sc_id) => self.soundcloud.track_playlists(&sc_id).await,
+                None => Ok(Vec::new()),
+            };
+            (exact, searched)
+        };
+
+        match (exact_res, search_res) {
+            (Err(err), Err(_)) => PlaylistProviderResult {
+                playlists: vec![],
+                error: Some(err.to_string()),
+            },
+            (exact, searched) => PlaylistProviderResult {
+                playlists: merge_playlist_lists(exact.unwrap_or_default(), searched.unwrap_or_default(), 16),
+                error: None,
+            },
+        }
+    }
+
+    async fn match_on_soundcloud(&self, track: &Track, query: &str) -> Option<String> {
+        let candidates = self.soundcloud.search(query).await.ok()?;
+        candidates
+            .iter()
+            .take(MATCH_CANDIDATES)
+            .find(|candidate| is_confident_track_match(track, candidate))
+            .map(|candidate| candidate.id.clone())
+    }
+
+    /// Tracks similar to `track`. YouTube uses its radio mix. SoundCloud uses related tracks.
+    /// A Spotify import is matched to a YouTube video first, then that video's radio is used.
+    pub async fn similar(&self, track: &Track) -> Vec<Track> {
+        #[cfg(feature = "smoke-test")]
+        if track.id.starts_with("scarpify-test-") { return crate::fixtures::tracks(); }
+        let found = match track.provider {
+            Provider::Youtube => self.youtube.radio(&track.id).await,
+            Provider::Soundcloud => self.soundcloud.related(&track.id).await,
+            Provider::Spotify => match self.match_on_youtube(track).await {
+                Ok(video_id) => self.youtube.radio(&video_id).await,
+                Err(err) => Err(err),
+            },
+        };
+        found.unwrap_or_default()
     }
 
     /// Imports a playlist or album, picking the service from the link.
     pub async fn import(&self, link: &str) -> Result<Collection> {
+        #[cfg(feature = "smoke-test")]
+        if !link.is_empty() { return Ok(crate::fixtures::collection()); }
         let link = link.trim();
         if link.contains("spotify") {
             spotify::import(&self.http, link).await
@@ -142,6 +317,10 @@ impl Sources {
 
     /// Returns a cached stream when one was prefetched and is still valid, resolving otherwise.
     pub async fn stream(&self, track: &Track) -> Result<ResolvedStream> {
+        #[cfg(feature = "smoke-test")]
+        if track.id.starts_with("scarpify-test-") {
+            return Ok(ResolvedStream { source: MediaSource::Memory { data: crate::fixtures::AUDIO }, format_hint: "mp3", gain: 1.0 });
+        }
         let key = stream_key(track);
         let cached = lock(&self.streams)
             .get(&key)
@@ -257,6 +436,68 @@ fn stream_key(track: &Track) -> String {
     format!("{:?}:{}", track.provider, track.id)
 }
 
+fn normalize_words(value: &str) -> Vec<String> {
+    value
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Builds a concise `artist title` query without duplicating the artist if already in the title.
+fn track_playlist_query(track: &Track) -> String {
+    let title = track.title.trim();
+    let artist = track.artists.first().map(|a| a.trim()).unwrap_or("");
+    if artist.is_empty() {
+        return title.to_owned();
+    }
+    if title.is_empty() {
+        return artist.to_owned();
+    }
+    let title_lower = title.to_lowercase();
+    let artist_lower = artist.to_lowercase();
+    if title_lower.contains(&artist_lower) {
+        title.to_owned()
+    } else {
+        format!("{artist} {title}")
+    }
+}
+
+fn is_confident_track_match(source: &Track, candidate: &Track) -> bool {
+    if let (Some(a), Some(b)) = (source.duration_ms, candidate.duration_ms) {
+        if a.abs_diff(b) > MATCH_DURATION_TOLERANCE_MS {
+            return false;
+        }
+    }
+    let title_words = normalize_words(&source.title);
+    if title_words.is_empty() {
+        return false;
+    }
+    let haystack = normalize_words(&format!("{} {}", candidate.artists.join(" "), candidate.title));
+    let matched = title_words.iter().filter(|word| haystack.contains(word)).count();
+    matched * 2 >= title_words.len()
+}
+
+fn merge_playlist_lists(
+    primary: Vec<PlaylistSummary>,
+    secondary: Vec<PlaylistSummary>,
+    limit: usize,
+) -> Vec<PlaylistSummary> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in primary.into_iter().chain(secondary) {
+        if out.len() >= limit {
+            break;
+        }
+        let key = (item.provider, item.id.clone());
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -358,6 +599,44 @@ mod live_import_tests {
             );
             assert!(!collection.tracks.is_empty());
         }
+    }
+
+    #[test]
+    #[ignore = "requires network access"]
+    fn searches_and_loads_playlists_for_track() {
+        let dir = std::env::temp_dir().join("scarpify-live-playlist-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources = Sources::new(Client::new(), dir).unwrap();
+
+        let yt = tauri::async_runtime::block_on(sources.search_youtube("daft punk get lucky"));
+        let sc = tauri::async_runtime::block_on(sources.search_soundcloud("daft punk get lucky"));
+        println!("search youtube playlists: {}, soundcloud playlists: {}", yt.playlists.len(), sc.playlists.len());
+        assert!(yt.error.is_none(), "{:?}", yt.error);
+        assert!(sc.error.is_none(), "{:?}", sc.error);
+        assert!(!yt.playlists.is_empty(), "expected YouTube Music playlists");
+        assert!(!sc.playlists.is_empty(), "expected SoundCloud playlists");
+
+        let seed = &yt.tracks[0];
+        let yt_for_track = tauri::async_runtime::block_on(sources.track_playlists_youtube(seed));
+        let sc_for_track = tauri::async_runtime::block_on(sources.track_playlists_soundcloud(seed));
+        let verified_count = sc_for_track.playlists.iter().filter(|p| p.verified_track).count();
+        println!(
+            "track playlists for '{}': yt={}, sc={} (verified={})",
+            seed.title,
+            yt_for_track.playlists.len(),
+            sc_for_track.playlists.len(),
+            verified_count
+        );
+        assert!(yt_for_track.error.is_none(), "{:?}", yt_for_track.error);
+        assert!(sc_for_track.error.is_none(), "{:?}", sc_for_track.error);
+        assert!(!yt_for_track.playlists.is_empty());
+        assert!(!sc_for_track.playlists.is_empty());
+
+        let opened_yt = tauri::async_runtime::block_on(sources.release(Provider::Youtube, &yt.playlists[0].id)).unwrap();
+        let opened_sc = tauri::async_runtime::block_on(sources.release(Provider::Soundcloud, &sc.playlists[0].id)).unwrap();
+        println!("opened yt '{}' ({} tracks), sc '{}' ({} tracks)", opened_yt.name, opened_yt.tracks.len(), opened_sc.name, opened_sc.tracks.len());
+        assert!(!opened_yt.tracks.is_empty());
+        assert!(!opened_sc.tracks.is_empty());
     }
 }
 
@@ -472,5 +751,56 @@ mod expiry_tests {
         let expiry = url_expiry("https://example.com/audio.mp3");
         assert!(expiry > SystemTime::now() && expiry <= SystemTime::now() + FALLBACK_LIFETIME);
         assert!(!is_fresh(SystemTime::now() + Duration::from_secs(10)));
+    }
+
+    fn sample_track(provider: Provider, id: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> Track {
+        Track {
+            id: id.into(),
+            provider,
+            title: title.into(),
+            artists: if artist.is_empty() { vec![] } else { vec![artist.into()] },
+            album: None,
+            duration_ms,
+            artwork: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn builds_track_playlist_query_without_repeating_artist() {
+        let normal = sample_track(Provider::Youtube, "1", "Get Lucky", "Daft Punk", None);
+        assert_eq!(track_playlist_query(&normal), "Daft Punk Get Lucky");
+
+        let embedded = sample_track(Provider::Soundcloud, "2", "Daft Punk - Get Lucky", "Daft Punk", None);
+        assert_eq!(track_playlist_query(&embedded), "Daft Punk - Get Lucky");
+    }
+
+    #[test]
+    fn verifies_cross_provider_track_match_before_attaching_playlists() {
+        let yt = sample_track(Provider::Youtube, "yt1", "Get Lucky", "Daft Punk", Some(248_000));
+        let sc_good = sample_track(Provider::Soundcloud, "sc1", "Daft Punk - Get Lucky (Radio Edit)", "Daft Punk", Some(249_000));
+        let sc_long = sample_track(Provider::Soundcloud, "sc2", "Get Lucky", "Daft Punk", Some(420_000));
+        let sc_other = sample_track(Provider::Soundcloud, "sc3", "Around the World", "Daft Punk", Some(248_000));
+
+        assert!(is_confident_track_match(&yt, &sc_good));
+        assert!(!is_confident_track_match(&yt, &sc_long));
+        assert!(!is_confident_track_match(&yt, &sc_other));
+    }
+
+    #[test]
+    fn merges_verified_playlists_ahead_of_search_results_without_duplicates() {
+        let mk = |id: &str, verified_track: bool| PlaylistSummary {
+            id: id.into(),
+            provider: Provider::Soundcloud,
+            name: id.into(),
+            owner: None,
+            artwork: None,
+            track_count: Some(10),
+            url: None,
+            verified_track,
+        };
+        let merged = merge_playlist_lists(vec![mk("1", true), mk("2", true)], vec![mk("2", false), mk("3", false)], 10);
+        let pairs: Vec<(&str, bool)> = merged.iter().map(|p| (p.id.as_str(), p.verified_track)).collect();
+        assert_eq!(pairs, vec![("1", true), ("2", true), ("3", false)]);
     }
 }

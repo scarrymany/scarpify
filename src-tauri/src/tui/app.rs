@@ -1042,6 +1042,12 @@ impl App {
             PlayerEvent::Error { message } => {
                 self.toast(format(&self.dict.errors.playback, &[("error", &message)]), true);
             }
+            PlayerEvent::Stopped => {
+                self.engine_loaded = false;
+                self.status = Status::Idle;
+                self.position_ms = 0;
+                self.sync_presence();
+            }
         }
     }
 
@@ -1097,9 +1103,14 @@ impl App {
         let id = self.play_id;
         let services = self.services.clone();
         let tx = self.tx.clone();
+        let generation = services.engine.begin_load();
 
         tauri::async_runtime::spawn(async move {
-            match crate::play_track(&services.sources, &services.engine, &track).await {
+            let result = crate::play_track(&services.sources, &services.engine, &track, generation).await;
+            if result.is_err() {
+                services.engine.fail_load(generation);
+            }
+            match result {
                 Ok(()) => {
                     if services.library.mark_played(&track).is_ok() {
                         let _ = tx.send(Message::Played);

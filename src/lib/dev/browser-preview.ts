@@ -7,7 +7,7 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import type { LibrarySnapshot, OutputDevice, ProviderResult, Recognition, SavedCollection, Track } from "$lib/types";
+import type { ArtistPage, LibrarySnapshot, OutputDevice, PlaylistProviderResult, PlaylistSummary, ProviderResult, Recognition, ReleaseDetails, SavedCollection, Track } from "$lib/types";
 import { version } from "../../../package.json";
 
 interface Fixture {
@@ -71,13 +71,95 @@ function save(collection: Omit<SavedCollection, "id" | "createdAt" | "pinned" | 
   return saved;
 }
 
+function demoPlaylists(provider: "youtube" | "soundcloud", query: string, verified = false): PlaylistSummary[] {
+  const label = query.trim() || "Demo";
+  return [
+    {
+      id: `${provider}-playlist-1`,
+      provider,
+      name: `${label} Mix`,
+      owner: provider === "youtube" ? "YouTube Music" : "Demo DJ",
+      artwork: `https://picsum.photos/seed/scarpify-pl-${provider}-1/300/300`,
+      trackCount: 24,
+      url:
+        provider === "youtube"
+          ? `https://music.youtube.com/playlist?list=${provider}-playlist-1`
+          : `https://soundcloud.com/demo/sets/${provider}-playlist-1`,
+      verifiedTrack: verified,
+    },
+    {
+      id: `${provider}-playlist-2`,
+      provider,
+      name: `Best of ${label}`,
+      owner: "Community",
+      artwork: `https://picsum.photos/seed/scarpify-pl-${provider}-2/300/300`,
+      trackCount: 42,
+      url:
+        provider === "youtube"
+          ? `https://music.youtube.com/playlist?list=${provider}-playlist-2`
+          : `https://soundcloud.com/demo/sets/${provider}-playlist-2`,
+      verifiedTrack: false,
+    },
+  ];
+}
+
 function search(provider: "youtube" | "soundcloud", query: string): ProviderResult {
   const real = fixture.search?.[provider];
-  if (real) return { tracks: real, error: null };
+  if (real) return { tracks: real, artists: [], playlists: [], error: null };
   const tracks = demoTracks(20, query.length * 3).filter((t) =>
     provider === "soundcloud" ? t.provider === "soundcloud" : t.provider !== "soundcloud",
   );
-  return { tracks, error: null };
+  return {
+    tracks,
+    artists: [
+      {
+        id: `${provider}-artist`,
+        provider,
+        name: query.trim() || "Demo artist",
+        artwork: "https://picsum.photos/seed/scarpify-artist/300/300",
+      },
+    ],
+    playlists: demoPlaylists(provider, query),
+    error: null,
+  };
+}
+
+function trackPlaylists(provider: "youtube" | "soundcloud", track: Track): PlaylistProviderResult {
+  return {
+    playlists: demoPlaylists(provider, track.title, provider === "soundcloud"),
+    error: null,
+  };
+}
+
+function artistPage(provider: Track["provider"], id: string): ArtistPage {
+  const songs = demoTracks(12).map((track) => ({ ...track, provider }));
+  return {
+    artist: { id, provider, name: "Demo artist", artwork: songs[0]?.artwork ?? null },
+    header: songs[0]?.artwork ?? null,
+    description: "A short biography used only in the browser preview.",
+    popular: songs.slice(0, 5),
+    songs,
+    releases: [
+      { id: "demo-album", name: "Demo album", artwork: songs[1]?.artwork ?? null, kind: "album", year: 2024 },
+    ],
+    featuring: [],
+    similar: [{ id: "demo-similar", provider, name: "Similar artist", artwork: songs[2]?.artwork ?? null }],
+  };
+}
+
+function releaseDetails(provider: Track["provider"], id: string): ReleaseDetails {
+  return {
+    kind: id.startsWith("MPREb") ? "album" : "playlist",
+    name: id,
+    owner: "Demo artist",
+    artwork: "https://picsum.photos/seed/scarpify-release/400/400",
+    provider,
+    tracks: demoTracks(8).map((track) => ({ ...track, provider })),
+    url:
+      provider === "youtube"
+        ? `https://music.youtube.com/playlist?list=${id}`
+        : `https://soundcloud.com/demo/sets/${id}`,
+  };
 }
 
 function playerEvent(payload: object) {
@@ -88,12 +170,37 @@ mockWindows("main");
 
 mockIPC(
   (command, raw) => {
-    const args = (raw ?? {}) as Record<string, never>;
+    const args = (raw ?? {}) as Record<string, any>;
     switch (command) {
       case "search_youtube":
         return search("youtube", args.query);
       case "search_soundcloud":
         return search("soundcloud", args.query);
+      case "artist_page":
+        return artistPage(args.provider, args.id);
+      case "release_tracks":
+        return releaseDetails(args.provider, args.id);
+      case "track_playlists_youtube":
+        return trackPlaylists("youtube", args.track as Track);
+      case "track_playlists_soundcloud":
+        return trackPlaylists("soundcloud", args.track as Track);
+      case "save_release": {
+        const existing = library.collections.find((c) => c.source === args.source);
+        if (existing) return structuredClone(existing);
+        const col = args.collection as ReleaseDetails;
+        return save({
+          origin: "import",
+          source: args.source,
+          kind: col.kind,
+          name: col.name,
+          owner: col.owner,
+          artwork: col.artwork,
+          provider: col.provider,
+          tracks: col.tracks,
+        });
+      }
+      case "similar_tracks":
+        return demoTracks(8, 40);
       case "import_playlist": {
         const imported = fixture.imports?.shift();
         return save({
@@ -179,6 +286,29 @@ mockIPC(
         library.collections.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
         return null;
       }
+      case "handoff_phone_stop":
+        return null;
+      case "lyrics_for":
+        return {
+          synced: "[00:01.00] Line one\n[00:08.00] Line two\n[00:21.00]\n[00:36.00] Line three\n",
+          plain: "Line one\nLine two\nLine three",
+          instrumental: false,
+        };
+      case "handoff_phone_start":
+        return { code: "042817", expiresAtMs: Date.now() + 90_000 };
+      case "handoff_phone_receive":
+        return {
+          queue: [demoTrack(1)],
+          index: 0,
+          positionMs: 1000,
+          status: "paused",
+          repeat: "off",
+          shuffle: false,
+          includesLibrary: true,
+          library: structuredClone(library),
+        };
+      case "library_merge":
+        return args.snapshot ? structuredClone(args.snapshot) : null;
       case "plugin:app|version":
         return version;
       default:

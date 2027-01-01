@@ -30,6 +30,8 @@ interface Persisted {
   closeToTray: boolean;
   /** Output device id; `null` follows the system default. */
   audioDevice: string | null;
+  /** Keep extending the queue with tracks similar to the one that is playing. */
+  autoMode: boolean;
 }
 
 const KEY = "settings";
@@ -49,6 +51,7 @@ const defaults: Persisted = {
   discordPresence: true,
   closeToTray: true,
   audioDevice: null,
+  autoMode: false,
 };
 
 class Settings {
@@ -59,6 +62,7 @@ class Settings {
   discordPresence = $state(defaults.discordPresence);
   closeToTray = $state(defaults.closeToTray);
   audioDevice = $state<string | null>(defaults.audioDevice);
+  autoMode = $state(defaults.autoMode);
 
   constructor() {
     const stored = { ...defaults, ...load<Partial<Persisted>>(KEY, {}) };
@@ -69,6 +73,7 @@ class Settings {
     this.discordPresence = stored.discordPresence;
     this.closeToTray = stored.closeToTray;
     this.audioDevice = stored.audioDevice;
+    this.autoMode = stored.autoMode ?? false;
   }
 
   get accentColor(): string {
@@ -84,6 +89,7 @@ class Settings {
       discordPresence: this.discordPresence,
       closeToTray: this.closeToTray,
       audioDevice: this.audioDevice,
+      autoMode: this.autoMode,
     });
   }
 }

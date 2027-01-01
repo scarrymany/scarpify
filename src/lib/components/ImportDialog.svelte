@@ -110,16 +110,11 @@
   }
 
   .dialog {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    z-index: var(--layer-dialog);
-    width: min(500px, calc(100vw - 32px));
+    --dialog-width: 500px;
     padding: 28px;
     border-radius: var(--radius-panel);
     background: var(--surface-raised);
     box-shadow: var(--shadow);
-    translate: -50% -50%;
   }
 
   .providers {

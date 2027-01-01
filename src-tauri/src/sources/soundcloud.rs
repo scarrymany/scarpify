@@ -9,11 +9,13 @@ use tokio::sync::Mutex;
 use super::{ResolvedStream, BROWSER_USER_AGENT};
 use crate::audio::stream::MediaSource;
 use crate::error::{Error, Result};
-use crate::model::{Collection, CollectionKind, Provider, Track};
+use crate::model::{Artist, ArtistPage, Collection, CollectionKind, PlaylistSummary, Provider, Track};
 
 const HOME_URL: &str = "https://soundcloud.com/";
 const API_URL: &str = "https://api-v2.soundcloud.com";
 const SEARCH_LIMIT: &str = "30";
+const PLAYLIST_SEARCH_LIMIT: &str = "12";
+const TRACK_PLAYLIST_LIMIT: &str = "16";
 /// The web app embeds its public client id in the hydration data of every page.
 const CLIENT_ID_MARKER: &str = "\"hydratable\":\"apiClient\",\"data\":{\"id\":\"";
 const CLIENT_ID_LEN: usize = 32;
@@ -63,8 +65,30 @@ struct ApiPlaylist {
     set_type: Option<String>,
     title: String,
     artwork_url: Option<String>,
+    #[serde(default)]
+    permalink_url: Option<String>,
     user: ApiUser,
     /// Only the first few tracks are complete; the rest are `{ id, ... }` stubs.
+    tracks: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct PlaylistPage {
+    collection: Vec<ApiPlaylistSummary>,
+}
+
+#[derive(Deserialize)]
+struct ApiPlaylistSummary {
+    id: u64,
+    title: String,
+    #[serde(default)]
+    artwork_url: Option<String>,
+    #[serde(default)]
+    permalink_url: Option<String>,
+    #[serde(default)]
+    track_count: Option<u64>,
+    user: ApiUser,
+    #[serde(default)]
     tracks: Vec<serde_json::Value>,
 }
 
@@ -72,6 +96,21 @@ struct ApiPlaylist {
 struct ApiUser {
     username: String,
     avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UserPage {
+    collection: Vec<ApiProfile>,
+}
+
+#[derive(Deserialize)]
+struct ApiProfile {
+    id: u64,
+    username: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -206,20 +245,109 @@ impl SoundCloud {
         let page: SearchPage = self
             .api_get(&url, &[("q", query), ("limit", SEARCH_LIMIT)])
             .await?;
+        Ok(self.remember(page.collection))
+    }
 
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<Artist>> {
+        let page: UserPage = self
+            .api_get(&format!("{API_URL}/search/users"), &[("q", query), ("limit", "8")])
+            .await?;
+        Ok(page
+            .collection
+            .into_iter()
+            .map(|user| Artist {
+                id: user.id.to_string(),
+                provider: Provider::Soundcloud,
+                name: user.username,
+                artwork: enlarge(user.avatar_url),
+            })
+            .collect())
+    }
+
+    pub async fn search_playlists(&self, query: &str) -> Result<Vec<PlaylistSummary>> {
+        let page: PlaylistPage = self
+            .api_get(
+                &format!("{API_URL}/search/playlists"),
+                &[("q", query), ("limit", PLAYLIST_SEARCH_LIMIT)],
+            )
+            .await?;
+        Ok(page
+            .collection
+            .into_iter()
+            .filter(|item| item.track_count != Some(0))
+            .map(|item| to_playlist_summary(item, false))
+            .collect())
+    }
+
+    /// Public playlists on SoundCloud that explicitly contain `track_id`.
+    pub async fn track_playlists(&self, track_id: &str) -> Result<Vec<PlaylistSummary>> {
+        let page: PlaylistPage = self
+            .api_get(
+                &format!("{API_URL}/tracks/{track_id}/playlists_without_albums"),
+                &[("limit", TRACK_PLAYLIST_LIMIT)],
+            )
+            .await?;
+        Ok(page
+            .collection
+            .into_iter()
+            .filter(|item| item.track_count != Some(0))
+            .map(|item| to_playlist_summary(item, true))
+            .collect())
+    }
+
+    pub async fn playlist(&self, id: &str) -> Result<Collection> {
+        let playlist: ApiPlaylist = self.api_get(&format!("{API_URL}/playlists/{id}"), &[]).await?;
+        if playlist.kind != KIND_PLAYLIST {
+            return Err(Error::UnsupportedLink);
+        }
+        self.hydrate_playlist(playlist).await
+    }
+
+    /// Tracks uploaded by the user. SoundCloud does not publish a discography shelf here.
+    pub async fn artist(&self, id: &str) -> Result<ArtistPage> {
+        let user: ApiProfile = self.api_get(&format!("{API_URL}/users/{id}"), &[]).await?;
+        let page: SearchPage = self
+            .api_get(&format!("{API_URL}/users/{id}/tracks"), &[("limit", "40")])
+            .await?;
+        let songs = self.remember(page.collection);
+        let artwork = enlarge(user.avatar_url);
+        Ok(ArtistPage {
+            artist: Artist {
+                id: user.id.to_string(),
+                provider: Provider::Soundcloud,
+                name: user.username,
+                artwork: artwork.clone(),
+            },
+            header: artwork,
+            description: user.description.filter(|text| !text.trim().is_empty()),
+            popular: songs.iter().take(10).cloned().collect(),
+            songs,
+            releases: Vec::new(),
+            featuring: Vec::new(),
+            similar: Vec::new(),
+        })
+    }
+
+    pub async fn related(&self, id: &str) -> Result<Vec<Track>> {
+        let page: SearchPage = self
+            .api_get(&format!("{API_URL}/tracks/{id}/related"), &[("limit", "20")])
+            .await?;
+        Ok(self.remember(page.collection))
+    }
+
+    fn remember(&self, tracks: Vec<ApiTrack>) -> Vec<Track> {
         let mut cache = self.lock_playback();
         if cache.len() > PLAYBACK_CACHE_LIMIT {
             cache.clear();
         }
-        Ok(page
-            .collection
+        tracks
             .into_iter()
             .filter_map(|api_track| {
                 let (track, playback) = api_track.into_parts();
                 cache.insert(track.id.clone(), playback?);
                 Some(track)
             })
-            .collect())
+            .collect()
     }
 
     pub async fn import(&self, link: &str) -> Result<Collection> {
@@ -234,7 +362,10 @@ impl SoundCloud {
         if playlist.kind != KIND_PLAYLIST {
             return Err(Error::UnsupportedLink);
         }
+        self.hydrate_playlist(playlist).await
+    }
 
+    async fn hydrate_playlist(&self, playlist: ApiPlaylist) -> Result<Collection> {
         let ids: Vec<u64> = playlist
             .tracks
             .iter()
@@ -260,7 +391,7 @@ impl SoundCloud {
         }
 
         let mut cache = self.lock_playback();
-        let tracks = ids
+        let tracks: Vec<Track> = ids
             .iter()
             .filter_map(|id| complete.remove(id))
             .filter_map(|api_track| {
@@ -274,16 +405,19 @@ impl SoundCloud {
             None | Some("") => CollectionKind::Playlist,
             Some(_) => CollectionKind::Album,
         };
+        let artwork = playlist
+            .artwork_url
+            .map(|url| url.replace(ARTWORK_SMALL, ARTWORK_LARGE))
+            .or_else(|| tracks.iter().find_map(|t| t.artwork.clone()))
+            .or_else(|| enlarge(playlist.user.avatar_url));
         Ok(Collection {
             kind,
             name: playlist.title,
             owner: Some(playlist.user.username),
-            artwork: playlist
-                .artwork_url
-                .or(playlist.user.avatar_url)
-                .map(|url| url.replace(ARTWORK_SMALL, ARTWORK_LARGE)),
+            artwork,
             provider: Provider::Soundcloud,
             tracks,
+            url: playlist.permalink_url,
         })
     }
 
@@ -366,6 +500,29 @@ impl SoundCloud {
     }
 }
 
+fn enlarge(url: Option<String>) -> Option<String> {
+    url.map(|value| value.replace(ARTWORK_SMALL, ARTWORK_LARGE))
+}
+
+fn to_playlist_summary(item: ApiPlaylistSummary, verified_track: bool) -> PlaylistSummary {
+    let first_track_art = item
+        .tracks
+        .iter()
+        .find_map(|t| t.get("artwork_url").and_then(serde_json::Value::as_str))
+        .map(str::to_owned);
+    let artwork = enlarge(item.artwork_url.or(first_track_art).or(item.user.avatar_url));
+    PlaylistSummary {
+        id: item.id.to_string(),
+        provider: Provider::Soundcloud,
+        name: item.title,
+        owner: Some(item.user.username),
+        artwork,
+        track_count: item.track_count,
+        url: item.permalink_url,
+        verified_track,
+    }
+}
+
 fn unavailable() -> Error {
     Error::Unavailable("track is not available for streaming".into())
 }
@@ -403,5 +560,24 @@ mod tests {
             Some("tALhrIHY34p48SpHQCwLnMs3ivsiyNZI")
         );
         assert_eq!(extract_client_id("no data"), None);
+    }
+
+    #[test]
+    fn falls_back_playlist_artwork_to_first_track_and_enlarges() {
+        let json = r#"{
+            "id": 2305768017,
+            "title": "Get Lucky Mix",
+            "artwork_url": null,
+            "permalink_url": "https://soundcloud.com/u/sets/get-lucky-mix",
+            "track_count": 49,
+            "user": { "username": "kioloxxxi", "avatar_url": "https://i1.sndcdn.com/avatars-1-large.jpg" },
+            "tracks": [{ "id": 1, "artwork_url": "https://i1.sndcdn.com/artworks-1-large.jpg" }]
+        }"#;
+        let parsed: ApiPlaylistSummary = serde_json::from_str(json).unwrap();
+        let summary = to_playlist_summary(parsed, true);
+        assert_eq!(summary.id, "2305768017");
+        assert_eq!(summary.artwork.as_deref(), Some("https://i1.sndcdn.com/artworks-1-t500x500.jpg"));
+        assert_eq!(summary.track_count, Some(49));
+        assert!(summary.verified_track);
     }
 }
