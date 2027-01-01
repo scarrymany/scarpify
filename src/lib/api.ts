@@ -1,14 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type {
-  LibrarySnapshot,
-  OutputDevice,
-  PlayerEvent,
-  ProviderResult,
-  Recognition,
-  SavedCollection,
-  Track,
-} from "./types";
+import type { ArtistPage, LibrarySnapshot, OutputDevice, PlaybackTransfer, PlayerEvent, PlaylistProviderResult, Provider, ProviderResult, Recognition, ReleaseDetails, SavedCollection, Track } from "./types";
 
 const PLAYER_EVENT = "player";
 const TRAY_TOGGLE_EVENT = "tray-toggle";
@@ -17,6 +9,12 @@ const MEDIA_CONTROL_EVENT = "media-control";
 export const api = {
   searchYoutube: (query: string) => invoke<ProviderResult>("search_youtube", { query }),
   searchSoundcloud: (query: string) => invoke<ProviderResult>("search_soundcloud", { query }),
+  artistPage: (provider: Provider, id: string) => invoke<ArtistPage>("artist_page", { provider, id }),
+  releaseTracks: (provider: Provider, id: string) => invoke<ReleaseDetails>("release_tracks", { provider, id }),
+  trackPlaylistsYoutube: (track: Track) => invoke<PlaylistProviderResult>("track_playlists_youtube", { track }),
+  trackPlaylistsSoundcloud: (track: Track) => invoke<PlaylistProviderResult>("track_playlists_soundcloud", { track }),
+  saveRelease: (collection: ReleaseDetails, source: string) => invoke<SavedCollection>("save_release", { collection, source }),
+  similarTracks: (track: Track) => invoke<Track[]>("similar_tracks", { track }),
   importPlaylist: (link: string) => invoke<SavedCollection>("import_playlist", { link }),
   recognizeVideo: (link: string) => invoke<Recognition>("recognize_video", { link }),
   prefetch: (track: Track) => invoke<void>("prefetch", { track }),
@@ -52,7 +50,31 @@ export const api = {
   setPinned: (id: string, pinned: boolean) => invoke<void>("collection_set_pinned", { id, pinned }),
   deleteCollection: (id: string) => invoke<void>("collection_delete", { id }),
   reorderCollections: (ids: string[]) => invoke<void>("collections_reorder", { ids }),
+  libraryMerge: (snapshot: LibrarySnapshot) => invoke<LibrarySnapshot>("library_merge", { snapshot }),
+  lyricsFor: (track: Track) => invoke<LyricsPayload>("lyrics_for", { track }),
+  handoffPhoneStart: (playback: PlaybackTransfer) => invoke<PhoneCode>("handoff_phone_start", { playback }),
+  handoffPhoneStop: () => invoke<void>("handoff_phone_stop"),
+  handoffPhoneReceive: (code: string) => invoke<PhoneTransfer>("handoff_phone_receive", { code }),
+  syncMediaSession: (session: { liked: boolean; repeat: string; shuffle: boolean; artwork: string | null }) =>
+    invoke<void>("sync_media_session", session),
 };
+
+export interface LyricsPayload {
+  synced: string | null;
+  plain: string | null;
+  instrumental: boolean;
+}
+
+export interface PhoneCode {
+  code: string;
+  expiresAtMs: number;
+}
+
+/** Playback fields are top-level; the library is optional. */
+export interface PhoneTransfer extends PlaybackTransfer {
+  includesLibrary?: boolean;
+  library?: LibrarySnapshot;
+}
 
 /** Settings shared with the terminal mode, which cannot read the webview's storage. */
 export interface TerminalPrefs {

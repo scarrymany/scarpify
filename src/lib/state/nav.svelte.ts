@@ -1,12 +1,22 @@
+import { trackKey, type Provider, type Track } from "$lib/types";
+
 export type Route =
   | { name: "home" }
   | { name: "search" }
   | { name: "liked" }
   | { name: "collection"; id: string }
+  | { name: "artist"; provider: Provider; id: string }
+  | { name: "release"; provider: Provider; id: string }
+  | { name: "track-playlists"; track: Track }
   | { name: "settings" };
 
 function sameRoute(a: Route, b: Route): boolean {
-  return a.name === b.name && (a.name !== "collection" || a.id === (b as typeof a).id);
+  if (a.name !== b.name) return false;
+  if (a.name === "collection" && b.name === "collection") return a.id === b.id;
+  if (a.name === "artist" && b.name === "artist") return a.provider === b.provider && a.id === b.id;
+  if (a.name === "release" && b.name === "release") return a.provider === b.provider && a.id === b.id;
+  if (a.name === "track-playlists" && b.name === "track-playlists") return trackKey(a.track) === trackKey(b.track);
+  return true;
 }
 
 /** Browser-like history so the back and forward buttons behave the way users expect. */

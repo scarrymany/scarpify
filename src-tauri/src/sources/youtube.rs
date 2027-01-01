@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
-use rustypipe::model::{Thumbnail, TrackItem};
+use rustypipe::model::{AlbumType, MusicPlaylistItem, Thumbnail, TrackItem};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -11,7 +12,7 @@ use tokio::sync::Mutex;
 use super::{ResolvedStream, BROWSER_USER_AGENT};
 use crate::audio::stream::MediaSource;
 use crate::error::{Error, Result};
-use crate::model::{Collection, CollectionKind, Provider, Track};
+use crate::model::{Artist, ArtistPage, Collection, CollectionKind, PlaylistSummary, Provider, ReleaseRef, Track};
 
 const WATCH_URL: &str = "https://music.youtube.com/watch?v=";
 const HOME_URL: &str = "https://www.youtube.com/";
@@ -23,6 +24,11 @@ const PLAYLIST_LIMIT: usize = 2000;
 const PLAYLIST_PARAM: &str = "list=";
 const ALBUM_PATH: &str = "/browse/";
 const ALBUM_ID_PREFIX: &str = "MPREb";
+const ARTIST_LIMIT: usize = 8;
+const PLAYLIST_SEARCH_LIMIT: usize = 12;
+const RELEASE_LIMIT: usize = 12;
+const SONG_LIMIT: usize = 80;
+const RADIO_LIMIT: usize = 25;
 
 struct StreamClient {
     name: &'static str,
@@ -110,7 +116,7 @@ impl Youtube {
             .storage_dir(storage_dir)
             .no_reporter()
             .no_botguard()
-            .build()?;
+            .build_with_client(crate::http_builder())?;
         Ok(Self {
             client,
             http,
@@ -127,6 +133,113 @@ impl Youtube {
         Ok(result.items.items.into_iter().map(to_track).collect())
     }
 
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<Artist>> {
+        let result = self.client.query().music_search_artists(query).await?;
+        Ok(result
+            .items
+            .items
+            .into_iter()
+            .take(ARTIST_LIMIT)
+            .map(|item| Artist {
+                artwork: pick_artwork(&item.avatar),
+                id: item.id,
+                provider: Provider::Youtube,
+                name: item.name,
+            })
+            .collect())
+    }
+
+    /// Searches both community and YouTube Music curated playlists and interleaves them.
+    pub async fn search_playlists(&self, query: &str) -> Result<Vec<PlaylistSummary>> {
+        let query_client = self.client.query();
+        let (community, curated) = tokio::join!(
+            query_client.music_search_playlists(query, true),
+            query_client.music_search_playlists(query, false),
+        );
+        match (community, curated) {
+            (Err(err), Err(_)) => Err(err.into()),
+            (community, curated) => {
+                let community_items = community
+                    .map(|r| r.items.items.into_iter().filter_map(to_playlist_summary).collect())
+                    .unwrap_or_default();
+                let curated_items = curated
+                    .map(|r| r.items.items.into_iter().filter_map(to_playlist_summary).collect())
+                    .unwrap_or_default();
+                Ok(interleave_unique_playlists(community_items, curated_items, PLAYLIST_SEARCH_LIMIT))
+            }
+        }
+    }
+
+    /// Popular tracks, the songs playlist, releases, featuring playlists and similar artists.
+    pub async fn artist(&self, id: &str) -> Result<ArtistPage> {
+        let page = self.client.query().music_artist(id, false).await?;
+        let songs = match page.tracks_playlist_id.as_deref() {
+            Some(playlist_id) => self.playlist_tracks(playlist_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let header = pick_artwork(&page.header_image);
+        Ok(ArtistPage {
+            artist: Artist {
+                id: page.id,
+                provider: Provider::Youtube,
+                name: page.name,
+                artwork: header.clone().or_else(|| songs.first().and_then(|t| t.artwork.clone())),
+            },
+            header,
+            description: page.description.filter(|text| !text.trim().is_empty()),
+            popular: page.tracks.into_iter().map(to_track).collect(),
+            songs,
+            releases: page
+                .albums
+                .into_iter()
+                .filter(|album| !matches!(album.album_type, AlbumType::Audiobook | AlbumType::Show))
+                .take(RELEASE_LIMIT)
+                .map(|album| ReleaseRef {
+                    id: album.id,
+                    name: album.name,
+                    artwork: pick_artwork(&album.cover),
+                    kind: release_kind(album.album_type),
+                    year: album.year,
+                })
+                .collect(),
+            featuring: page
+                .playlists
+                .into_iter()
+                .filter(|playlist| !playlist.is_podcast)
+                .take(RELEASE_LIMIT)
+                .map(|playlist| ReleaseRef {
+                    id: playlist.id,
+                    name: playlist.name,
+                    artwork: pick_artwork(&playlist.thumbnail),
+                    kind: "playlist".into(),
+                    year: None,
+                })
+                .collect(),
+            similar: page
+                .similar_artists
+                .into_iter()
+                .take(ARTIST_LIMIT)
+                .map(|item| Artist {
+                    artwork: pick_artwork(&item.avatar),
+                    id: item.id,
+                    provider: Provider::Youtube,
+                    name: item.name,
+                })
+                .collect(),
+        })
+    }
+
+    /// YouTube Music radio seeded by one video. The list is finite; the caller deduplicates.
+    pub async fn radio(&self, video_id: &str) -> Result<Vec<Track>> {
+        let page = self.client.query().music_radio_track(video_id).await?;
+        Ok(page.items.into_iter().take(RADIO_LIMIT).map(to_track).collect())
+    }
+
+    async fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        let playlist = self.client.query().music_playlist(id).await?;
+        Ok(playlist.tracks.items.into_iter().take(SONG_LIMIT).map(to_track).collect())
+    }
+
     pub async fn import(&self, link: &str) -> Result<Collection> {
         match parse_link(link).ok_or(Error::UnsupportedLink)? {
             Link::Playlist(id) => self.import_playlist(id).await,
@@ -135,6 +248,7 @@ impl Youtube {
     }
 
     async fn import_playlist(&self, id: &str) -> Result<Collection> {
+        let id = id.strip_prefix("VL").unwrap_or(id);
         let query = self.client.query();
         let mut playlist = query.music_playlist(id).await?;
         playlist.tracks.extend_limit(&query, PLAYLIST_LIMIT).await?;
@@ -145,6 +259,7 @@ impl Youtube {
             artwork: pick_artwork(&playlist.thumbnail),
             provider: Provider::Youtube,
             tracks: playlist.tracks.items.into_iter().map(to_track).collect(),
+            url: Some(format!("https://music.youtube.com/playlist?list={id}")),
         })
     }
 
@@ -169,6 +284,7 @@ impl Youtube {
             artwork,
             provider: Provider::Youtube,
             tracks,
+            url: Some(format!("https://music.youtube.com/browse/{id}")),
         })
     }
 
@@ -337,6 +453,80 @@ fn normalization_gain(loudness_db: f32) -> f32 {
     10f32.powf(-loudness_db.max(0.0) / 20.0)
 }
 
+fn release_kind(kind: AlbumType) -> String {
+    match kind {
+        AlbumType::Ep => "ep",
+        AlbumType::Single => "single",
+        _ => "album",
+    }
+    .into()
+}
+
+fn to_playlist_summary(item: MusicPlaylistItem) -> Option<PlaylistSummary> {
+    if item.is_podcast {
+        return None;
+    }
+    let id = item.id.strip_prefix("VL").unwrap_or(&item.id).to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    Some(PlaylistSummary {
+        url: Some(format!("https://music.youtube.com/playlist?list={id}")),
+        id,
+        provider: Provider::Youtube,
+        name: item.name,
+        owner: item.channel.map(|c| c.name),
+        artwork: pick_artwork(&item.thumbnail),
+        track_count: item.track_count,
+        verified_track: false,
+    })
+}
+
+fn next_unique(
+    iter: &mut std::vec::IntoIter<PlaylistSummary>,
+    seen: &mut HashSet<String>,
+) -> Option<PlaylistSummary> {
+    for mut item in iter.by_ref() {
+        let id = item.id.strip_prefix("VL").unwrap_or(&item.id).to_owned();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        item.id = id.clone();
+        if item.url.is_none() {
+            item.url = Some(format!("https://music.youtube.com/playlist?list={id}"));
+        }
+        return Some(item);
+    }
+    None
+}
+
+fn interleave_unique_playlists(
+    community: Vec<PlaylistSummary>,
+    curated: Vec<PlaylistSummary>,
+    limit: usize,
+) -> Vec<PlaylistSummary> {
+    let mut community_iter = community.into_iter();
+    let mut curated_iter = curated.into_iter();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let next_a = next_unique(&mut community_iter, &mut seen);
+        let next_b = next_unique(&mut curated_iter, &mut seen);
+        if next_a.is_none() && next_b.is_none() {
+            break;
+        }
+        if let Some(item) = next_a {
+            out.push(item);
+        }
+        if out.len() < limit {
+            if let Some(item) = next_b {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 fn to_track(item: TrackItem) -> Track {
     Track {
         url: Some(format!("{WATCH_URL}{}", item.id)),
@@ -395,5 +585,27 @@ mod tests {
     fn normalization_only_attenuates() {
         assert_eq!(normalization_gain(-3.0), 1.0);
         assert!((normalization_gain(6.0) - 0.501).abs() < 0.001);
+    }
+
+    #[test]
+    fn interleaves_community_and_curated_playlists_without_duplicates() {
+        let mk = |id: &str, name: &str| PlaylistSummary {
+            id: id.into(),
+            provider: Provider::Youtube,
+            name: name.into(),
+            owner: None,
+            artwork: None,
+            track_count: Some(20),
+            url: None,
+            verified_track: false,
+        };
+        let merged = interleave_unique_playlists(
+            vec![mk("VLPL1", "Community 1"), mk("PL2", "Community 2")],
+            vec![mk("PL1", "Dup 1"), mk("RD1", "Curated 1")],
+            10,
+        );
+        let ids: Vec<&str> = merged.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["PL1", "RD1", "PL2"]);
+        assert_eq!(merged[0].url.as_deref(), Some("https://music.youtube.com/playlist?list=PL1"));
     }
 }

@@ -87,8 +87,13 @@ describe("PlayPauseIcon", () => {
   it("morphs between two shapes with matching point counts", async () => {
     const { container, rerender } = render(PlayPauseIcon, { playing: false });
     const play = shapes(container);
+    const attributes = () => [...container.querySelectorAll("path")].map((p) => p.getAttribute("d"));
+    const fallbackPlay = attributes();
+    expect(fallbackPlay.every((d) => d?.startsWith("M"))).toBe(true);
     await rerender({ playing: true });
     const pause = shapes(container);
+    expect(attributes()).not.toEqual(fallbackPlay);
+    expect(attributes().every((d) => d?.startsWith("M"))).toBe(true);
 
     expect(play).toHaveLength(2);
     expect(pause).not.toEqual(play);
@@ -295,5 +300,29 @@ describe("ContextMenu", () => {
     expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveClass("danger");
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+});
+
+
+describe("touch controls", () => {
+  it("opens a track menu and its playlist submenu with taps", async () => {
+    render(TrackList, { tracks: [makeTrack(901)] });
+    render(ContextMenu);
+    await fireEvent.click(screen.getByRole("button", { name: "Track actions" }));
+    const parent = screen.getByRole("menuitem", { name: "Add to playlist" });
+    await fireEvent.pointerEnter(parent.closest(".entry")!);
+    await fireEvent.click(parent);
+    expect(screen.getByRole("menuitem", { name: "New playlist" })).toBeInTheDocument();
+    menu.close();
+  });
+
+  it("opens a track menu and navigates to Find in playlists", async () => {
+    const target = makeTrack(902);
+    render(TrackList, { tracks: [target] });
+    render(ContextMenu);
+    await fireEvent.click(screen.getByRole("button", { name: "Track actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Find in playlists" }));
+    expect(nav.current).toEqual({ name: "track-playlists", track: target });
+    menu.close();
   });
 });

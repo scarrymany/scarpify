@@ -15,6 +15,8 @@
   import { ui } from "$lib/state/ui.svelte";
   import { openTerminal } from "$lib/terminal";
 
+  import { supportsDesktopWindow, supportsDiscordPresence } from "$lib/platform";
+
   const REPOSITORY_URL = "https://github.com/scarrymany/scarpify";
 
   let version = $state("");
@@ -167,12 +169,13 @@
     <div class="field">
       <span class="label-block">
         <span class="label">{i18n.t.settings.discord}</span>
-        <span class="hint">{i18n.t.settings.discordHint}</span>
+        <span class="hint">{supportsDiscordPresence ? i18n.t.settings.discordHint : i18n.t.settings.discordUnavailable}</span>
       </span>
       <button
         class="switch"
         role="switch"
-        aria-checked={settings.discordPresence}
+        aria-checked={supportsDiscordPresence && settings.discordPresence}
+        disabled={!supportsDiscordPresence}
         aria-label={i18n.t.settings.discord}
         onclick={() => update(() => (settings.discordPresence = !settings.discordPresence))}
       >
@@ -180,23 +183,26 @@
       </button>
     </div>
 
-    <div class="field">
-      <span class="label-block">
-        <span class="label">{i18n.t.settings.tray}</span>
-        <span class="hint">{i18n.t.settings.trayHint}</span>
-      </span>
-      <button
-        class="switch"
-        role="switch"
-        aria-checked={settings.closeToTray}
-        aria-label={i18n.t.settings.tray}
-        onclick={() => update(() => (settings.closeToTray = !settings.closeToTray))}
-      >
-        <span class="knob"></span>
-      </button>
-    </div>
+    {#if supportsDesktopWindow}
+      <div class="field">
+        <span class="label-block">
+          <span class="label">{i18n.t.settings.tray}</span>
+          <span class="hint">{i18n.t.settings.trayHint}</span>
+        </span>
+        <button
+          class="switch"
+          role="switch"
+          aria-checked={settings.closeToTray}
+          aria-label={i18n.t.settings.tray}
+          onclick={() => update(() => (settings.closeToTray = !settings.closeToTray))}
+        >
+          <span class="knob"></span>
+        </button>
+      </div>
+    {/if}
   </section>
 
+  {#if supportsDesktopWindow}
   <section>
     <h2>{i18n.t.settings.terminal}</h2>
     <div class="field">
@@ -205,6 +211,20 @@
         <TerminalWindow />{i18n.t.settings.terminalAction}
       </button>
     </div>
+  </section>
+  {/if}
+
+  <section>
+    <h2>{i18n.t.handoff.section}</h2>
+    <div class="handoff-actions">
+      <button class="pill-button secondary" onclick={() => (ui.showCodeOpen = true)}>
+        {i18n.t.handoff.showCode}
+      </button>
+      <button class="pill-button secondary" onclick={() => (ui.enterCodeOpen = true)}>
+        {i18n.t.handoff.enterCode}
+      </button>
+    </div>
+    <p class="about">{i18n.t.handoff.showBody}</p>
   </section>
 
   <section>
@@ -397,6 +417,12 @@
     max-width: 52ch;
   }
 
+  .handoff-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   .about {
     display: flex;
     flex-direction: column;
@@ -408,5 +434,10 @@
   .product {
     color: var(--text);
     font-weight: 600;
+  }
+  @media (max-width: 900px) {
+    .settings { padding: 20px 12px 36px; gap: 24px; }
+    .field { flex-wrap: wrap; gap: 12px; }
+    .segmented { max-width: 100%; }
   }
 </style>

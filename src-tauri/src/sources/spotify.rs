@@ -1,5 +1,8 @@
 //! Account-free Spotify import: reads public playlists and albums from the embed player page.
 
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
 use futures_util::{stream, StreamExt};
 use reqwest::header::USER_AGENT;
 use reqwest::Client;
@@ -7,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::BROWSER_USER_AGENT;
+use crate::dns::Ipv4Resolver;
 use crate::error::{Error, Result};
 use crate::model::{Collection, CollectionKind, Provider, Track};
 
@@ -33,14 +37,8 @@ struct Link<'a> {
 
 pub async fn import(http: &Client, link: &str) -> Result<Collection> {
     let link = parse_link(link).ok_or(Error::UnsupportedLink)?;
-    let page = http
-        .get(format!("{EMBED_URL}/{}/{}", link.kind, link.id))
-        .header(USER_AGENT, BROWSER_USER_AGENT)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let ipv4 = ipv4_client()?;
+    let page = spotify_text(&ipv4, http, &format!("{EMBED_URL}/{}/{}", link.kind, link.id)).await?;
 
     let data = page
         .split_once(NEXT_DATA_START)
@@ -53,20 +51,59 @@ pub async fn import(http: &Client, link: &str) -> Result<Collection> {
         .ok_or_else(|| Error::Unavailable("playlist is private or does not exist".into()))?;
 
     let mut collection = parse_entity(entity)?;
+    collection.url = Some(format!("https://open.spotify.com/{}/{}", link.kind, link.id));
     // Playlist embeds carry only the playlist cover; albums share one cover anyway.
     if link.kind == "playlist" {
-        fill_track_covers(http, &mut collection.tracks).await;
+        fill_track_covers(&ipv4, http, &mut collection.tracks).await;
     }
     Ok(collection)
 }
 
-async fn fill_track_covers(http: &Client, tracks: &mut [Track]) {
+/// HTTP/1.1 to the A record only. Fastly's AAAA for open.spotify.com is unreachable
+/// on some networks; once that TCP handshake is the one hyper keeps, the request
+/// fails and IPv4 is never tried.
+fn ipv4_client() -> Result<Client> {
+    crate::http_builder()
+        .http1_only()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .dns_resolver(Arc::new(Ipv4Resolver))
+        .build()
+        .map_err(Error::from)
+}
+
+fn is_transport(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+async fn spotify_text(primary: &Client, fallback: &Client, url: &str) -> Result<String> {
+    let response = spotify_send(primary, fallback, url, None).await?;
+    response.error_for_status()?.text().await.map_err(Error::from)
+}
+
+async fn spotify_send(primary: &Client, fallback: &Client, url: &str, query: Option<&str>) -> Result<reqwest::Response> {
+    match send(primary, url, query).await {
+        Ok(response) => Ok(response),
+        Err(err) if is_transport(&err) => send(fallback, url, query).await.map_err(Error::from),
+        Err(err) => Err(Error::from(err)),
+    }
+}
+
+async fn send(client: &Client, url: &str, query: Option<&str>) -> reqwest::Result<reqwest::Response> {
+    let mut request = client.get(url).header(USER_AGENT, BROWSER_USER_AGENT);
+    if let Some(query) = query {
+        request = request.query(&[("url", query)]);
+    }
+    request.send().await
+}
+
+async fn fill_track_covers(primary: &Client, fallback: &Client, tracks: &mut [Track]) {
     // Owned ids keep the future free of borrowed closures, which `Send` inference rejects.
     let uris: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
     let covers: Vec<Option<String>> = stream::iter(uris)
         .map(|uri| {
-            let http = http.clone();
-            async move { track_cover(&http, &uri).await }
+            let primary = primary.clone();
+            let fallback = fallback.clone();
+            async move { track_cover(&primary, &fallback, &uri).await }
         })
         .buffered(COVER_CONCURRENCY)
         .collect()
@@ -79,16 +116,9 @@ async fn fill_track_covers(http: &Client, tracks: &mut [Track]) {
 }
 
 /// A missing cover is cosmetic, so any failure just keeps the playlist artwork.
-async fn track_cover(http: &Client, uri: &str) -> Option<String> {
-    let response = http
-        .get(OEMBED_URL)
-        .header(USER_AGENT, BROWSER_USER_AGENT)
-        .query(&[("url", uri)])
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+async fn track_cover(primary: &Client, fallback: &Client, uri: &str) -> Option<String> {
+    let response = spotify_send(primary, fallback, OEMBED_URL, Some(uri)).await.ok()?;
+    let response = response.error_for_status().ok()?;
     response.json::<OEmbed>().await.ok()?.thumbnail_url
 }
 
@@ -159,6 +189,7 @@ fn parse_entity(entity: &Value) -> Result<Collection> {
         artwork,
         provider: Provider::Spotify,
         tracks,
+        url: None,
     })
 }
 
@@ -178,5 +209,17 @@ mod tests {
         );
         assert_eq!(parse_link("https://open.spotify.com/track/11hcBLPtbMp4aQI6zGQLub"), None);
         assert_eq!(parse_link("https://example.com/playlist/x"), None);
+    }
+
+    #[test]
+    #[ignore = "requires network access"]
+    fn embed_page_loads_when_ipv6_is_unreachable() {
+        let http = Client::new();
+        let collection = tauri::async_runtime::block_on(import(
+            &http,
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        ))
+        .unwrap();
+        assert!(!collection.tracks.is_empty(), "{}", collection.name);
     }
 }

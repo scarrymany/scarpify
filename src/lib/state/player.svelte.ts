@@ -1,12 +1,15 @@
+import { supportsDiscordPresence } from "$lib/platform";
 import { api, errorMessage, onPlayerEvent, type MediaControl } from "$lib/api";
 import { format, i18n } from "$lib/i18n/index.svelte";
-import { trackKey, type PlayerEvent, type Track } from "$lib/types";
+import { RADIO_LOW, takeSimilar } from "$lib/radio";
+import { trackKey, type PlaybackTransfer, type PlayerEvent, type Track } from "$lib/types";
 import { library } from "./library.svelte";
+import { settings } from "./settings.svelte";
 import { load, save } from "./storage";
 import { toasts } from "./toasts.svelte";
 
 export type Status = "idle" | "loading" | "playing" | "paused";
-export type RepeatMode = "off" | "all" | "one";
+export type RepeatMode = import("$lib/types").RepeatMode;
 
 /** Pressing "previous" after this point restarts the track instead. */
 const RESTART_THRESHOLD_MS = 3000;
@@ -45,12 +48,33 @@ class Player {
   #loadId = 0;
   /** Whether the engine holds a decoded track that `resume` can continue. */
   #engineLoaded = false;
+  #restorePosition = 0;
+  /** Set for a handoff that should land paused instead of continuing out loud. */
+  #pauseWhenReady = false;
   #prefetchTimer: ReturnType<typeof setTimeout> | undefined;
+  #radioBusy = false;
   #prefetchedAt = new Map<string, number>();
 
   async init(): Promise<void> {
+    const saved = load<{ queue?: Track[]; index?: number; positionMs?: number } | null>("playback", null);
+    if (saved && Array.isArray(saved.queue) && saved.queue.length > 0 && saved.queue.every((t) =>
+      t && typeof t.id === "string" && typeof t.title === "string" && ["youtube", "soundcloud", "spotify"].includes(t.provider) &&
+      Array.isArray(t.artists) && t.artists.every((a) => typeof a === "string") &&
+      (t.durationMs === null || (typeof t.durationMs === "number" && Number.isFinite(t.durationMs) && t.durationMs >= 0))
+    ) && Number.isInteger(saved.index) && saved.index! >= 0 && saved.index! < saved.queue.length) {
+      this.queue = saved.queue;
+      this.#ordered = [...saved.queue];
+      this.index = saved.index!;
+      this.status = "paused";
+      this.#restorePosition = typeof saved.positionMs === "number" && Number.isFinite(saved.positionMs) ? Math.max(0, saved.positionMs) : 0;
+      this.#setPosition(this.#restorePosition);
+    }
     await onPlayerEvent((event) => this.#handle(event));
     await api.setVolume(this.#effectiveVolume());
+  }
+
+  persistSession(): void {
+    save("playback", { queue: this.queue, index: this.index, positionMs: this.positionMs });
   }
 
   /**
@@ -74,6 +98,7 @@ class Player {
           }
         : null,
     );
+    if (!supportsDiscordPresence) return;
     if (!playing || !track) {
       void api.updatePresence(null);
       return;
@@ -117,7 +142,8 @@ class Player {
   }
 
   playTracks(tracks: Track[], startIndex = 0): void {
-    if (tracks.length === 0) return;
+    if (!Number.isInteger(startIndex) || startIndex < 0 || startIndex >= tracks.length) return;
+    this.#restorePosition = 0;
     const start = tracks[startIndex];
     this.#ordered = [...tracks];
     if (this.shuffle) {
@@ -142,6 +168,7 @@ class Player {
 
   jumpTo(index: number): void {
     if (index < 0 || index >= this.queue.length) return;
+    this.#restorePosition = 0;
     this.index = index;
     void this.#load();
   }
@@ -173,7 +200,34 @@ class Player {
     else if (this.current) void this.#load();
   }
 
+  /**
+   * Appends a short batch of tracks similar to the current one when Auto mode is on
+   * and the queue is about to run out. Turning Auto mode off does not remove tracks.
+   */
+  extendRadio(): void {
+    if (!settings.autoMode || this.#radioBusy || !this.current || this.upcoming.length >= RADIO_LOW) return;
+    this.#radioBusy = true;
+    const seedKey = trackKey(this.current);
+    void api
+      .similarTracks({ ...this.current })
+      .then((found) => {
+        if (!settings.autoMode || !this.current || trackKey(this.current) !== seedKey) return;
+        const extra = takeSimilar(this.queue, found);
+        if (extra.length === 0) return;
+        this.queue = [...this.queue, ...extra];
+        this.#ordered = [...this.#ordered, ...extra];
+      })
+      .catch(() => {
+        // A failed lookup leaves the queue as it is.
+      })
+      .finally(() => {
+        this.#radioBusy = false;
+        if (settings.autoMode && this.current && trackKey(this.current) !== seedKey) this.extendRadio();
+      });
+  }
+
   next(): void {
+    this.#restorePosition = 0;
     if (this.index + 1 < this.queue.length) {
       this.index += 1;
     } else if (this.repeat === "all" && this.queue.length > 0) {
@@ -189,6 +243,7 @@ class Player {
       this.seek(0);
       return;
     }
+    this.#restorePosition = 0;
     this.index -= 1;
     void this.#load();
   }
@@ -252,13 +307,39 @@ class Player {
     clearTimeout(this.#prefetchTimer);
   }
 
-  async #load(): Promise<void> {
+  /** Snapshot the desktop sends to a phone. */
+  transfer(): PlaybackTransfer {
+    return {
+      queue: this.queue.map((track) => ({ ...track })),
+      index: this.index,
+      positionMs: Math.round(this.positionMs),
+      status: this.status === "playing" ? "playing" : "paused",
+      repeat: this.repeat,
+      shuffle: this.shuffle,
+    };
+  }
+
+  /** Continues a session received from the desktop app. */
+  adoptTransfer(playback: PlaybackTransfer): void {
+    if (!Array.isArray(playback.queue) || playback.queue.length === 0) return;
+    if (!Number.isInteger(playback.index) || playback.index < 0 || playback.index >= playback.queue.length) return;
+    this.#ordered = playback.queue.map((track) => ({ ...track }));
+    this.queue = playback.queue.map((track) => ({ ...track }));
+    this.index = playback.index;
+    this.shuffle = Boolean(playback.shuffle);
+    this.repeat = playback.repeat === "all" || playback.repeat === "one" ? playback.repeat : "off";
+    this.#restorePosition = Number.isFinite(playback.positionMs) ? Math.max(0, Math.round(playback.positionMs)) : 0;
+    void this.#load(playback.status !== "playing");
+  }
+
+  async #load(pauseWhenReady = false): Promise<void> {
     const track = this.current;
     if (!track) return;
     const loadId = ++this.#loadId;
     this.status = "loading";
     this.#engineLoaded = false;
-    this.#setPosition(0);
+    this.#pauseWhenReady = pauseWhenReady;
+    this.#setPosition(this.#restorePosition);
 
     try {
       await api.play(track);
@@ -273,11 +354,21 @@ class Player {
   #handle(event: PlayerEvent): void {
     switch (event.kind) {
       case "playing":
+        if (this.#restorePosition > 0) {
+          const position = this.#restorePosition;
+          this.#restorePosition = 0;
+          this.seek(position);
+        }
+        if (this.#pauseWhenReady) {
+          this.#pauseWhenReady = false;
+          void api.pause();
+        }
         this.#engineLoaded = true;
         this.status = "playing";
         this.#setPosition(event.positionMs);
         this.#syncNowPlaying();
         if (this.upcoming[0]) this.prefetch(this.upcoming[0]);
+        this.extendRadio();
         break;
       case "paused":
         this.status = "paused";
@@ -296,7 +387,16 @@ class Player {
           this.#syncNowPlaying();
         }
         break;
+      case "stopped":
+        this.#engineLoaded = false;
+        this.status = "paused";
+        this.#setPosition(0);
+        this.#syncNowPlaying();
+        break;
       case "error":
+        this.status = "paused";
+        this.#engineLoaded = false;
+        this.#syncNowPlaying();
         toasts.error(format(i18n.t.errors.generic, { error: event.message }));
         break;
     }

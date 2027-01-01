@@ -15,27 +15,44 @@ edition = "2021"
 name = "scarpify_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Explicit offline native QA build. Release CI must not enable this feature.
+smoke-test = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rodio = { version = "0.22", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-aac", "symphonia-isomp4"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3"] }
-rustypipe = "0.11"
-tokio = { version = "1", features = ["macros", "sync", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json", "gzip"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-discord-rich-presence = "1.1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 base64 = "0.22"
+getrandom = "0.2"
+if-addrs = "0.13"
+socket2 = "0.6"
 crc32fast = "1"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+souvlaki = { version = "0.9", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Desktop keeps the system trust store, the tray and the terminal UI.
+# Android has no system OpenSSL development ABI and no tray.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+rustypipe = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json", "gzip"] }
+discord-rich-presence = "1.1"
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -44,10 +61,14 @@ ratatui-image = { version = "11.1", default-features = false, features = ["cross
 unicode-width = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 
-[target.'cfg(windows)'.dependencies]
-souvlaki = { version = "0.9", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_SystemInformation"] }
-
+[target.'cfg(target_os = "android")'.dependencies]
+# RustyPipe uses QuickJS; upstream does not ship Android bindings.
+rquickjs = { version = "0.9", features = ["bindgen"] }
+jni = "0.21"
+ndk-context = "0.1"
+rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

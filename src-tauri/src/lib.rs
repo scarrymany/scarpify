@@ -1,10 +1,23 @@
+mod dns;
+#[cfg(target_os = "android")]
+mod mobile;
+#[cfg(windows)]
+mod thumbbar;
+#[cfg(feature = "smoke-test")]
+mod fixtures;
 mod audio;
+mod handoff;
 mod error;
+mod lyrics;
 mod library;
 #[cfg(windows)]
 mod media_session;
 mod mode;
 mod model;
+#[cfg(not(target_os = "android"))]
+mod presence;
+#[cfg(target_os = "android")]
+#[path = "presence_android.rs"]
 mod presence;
 mod shazam;
 mod sources;
@@ -23,9 +36,10 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use audio::devices::{self, OutputDevice};
 use audio::engine::{AudioEngine, LoadRequest};
 use error::{Error, Result};
+use handoff::{Handoff, PlaybackTransfer};
 use library::{LegacyLibrary, Library, SavedCollection, Snapshot};
 use mode::{AppDirs, Mode, UiPrefs};
-use model::{ProviderResult, Recognition, Track};
+use model::{Collection, Provider, ProviderResult, Recognition, Track};
 use presence::{NowPlaying, Presence};
 use sources::Sources;
 
@@ -39,6 +53,8 @@ struct AppState {
     engine: Arc<AudioEngine>,
     presence: Presence,
     library: Library,
+    handoff: Handoff,
+    lyrics: lyrics::LyricsCache,
 }
 
 #[tauri::command]
@@ -49,6 +65,36 @@ async fn search_youtube(query: String, state: State<'_, AppState>) -> Result<Pro
 #[tauri::command]
 async fn search_soundcloud(query: String, state: State<'_, AppState>) -> Result<ProviderResult> {
     Ok(state.sources.search_soundcloud(query.trim()).await)
+}
+
+#[tauri::command]
+async fn artist_page(provider: Provider, id: String, state: State<'_, AppState>) -> Result<model::ArtistPage> {
+    state.sources.artist(provider, id.trim()).await
+}
+
+#[tauri::command]
+async fn release_tracks(provider: Provider, id: String, state: State<'_, AppState>) -> Result<Collection> {
+    state.sources.release(provider, id.trim()).await
+}
+
+#[tauri::command]
+async fn track_playlists_youtube(track: Track, state: State<'_, AppState>) -> Result<model::PlaylistProviderResult> {
+    Ok(state.sources.track_playlists_youtube(&track).await)
+}
+
+#[tauri::command]
+async fn track_playlists_soundcloud(track: Track, state: State<'_, AppState>) -> Result<model::PlaylistProviderResult> {
+    Ok(state.sources.track_playlists_soundcloud(&track).await)
+}
+
+#[tauri::command]
+async fn save_release(collection: Collection, source: String, state: State<'_, AppState>) -> Result<SavedCollection> {
+    state.library.save_import(&collection, source.trim())
+}
+
+#[tauri::command]
+async fn similar_tracks(track: Track, state: State<'_, AppState>) -> Result<Vec<Track>> {
+    Ok(state.sources.similar(&track).await)
 }
 
 /// Resolves a stream in advance; a failure surfaces later, when the track is actually played.
@@ -71,29 +117,44 @@ async fn recognize_video(link: String, state: State<'_, AppState>) -> Result<Rec
 }
 
 #[tauri::command]
-async fn play(track: Track, state: State<'_, AppState>) -> Result<()> {
-    play_track(&state.sources, &state.engine, &track).await
+async fn play(app: AppHandle, track: Track, state: State<'_, AppState>) -> Result<()> {
+    let generation = state.engine.begin_load();
+    #[cfg(target_os = "android")]
+    if let Err(error) = mobile::prepare(&app, &track).await {
+        state.engine.fail_load(generation);
+        return Err(error);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    let result = play_track(&state.sources, &state.engine, &track, generation).await;
+    if result.is_err() {
+        state.engine.fail_load(generation);
+    }
+    result
 }
 
-async fn play_track(sources: &Sources, engine: &AudioEngine, track: &Track) -> Result<()> {
-    match start_playback(sources, engine, track).await {
+async fn play_track(sources: &Sources, engine: &AudioEngine, track: &Track, generation: u64) -> Result<()> {
+    match start_playback(sources, engine, track, generation).await {
         // A cached URL can expire or be refused by the CDN; one fresh resolution fixes that.
         Err(err) if !matches!(err, Error::Cancelled) => {
             sources.forget_stream(track);
-            start_playback(sources, engine, track).await
+            start_playback(sources, engine, track, generation).await
         }
         result => result,
     }
 }
 
-async fn start_playback(sources: &Sources, engine: &AudioEngine, track: &Track) -> Result<()> {
+async fn start_playback(sources: &Sources, engine: &AudioEngine, track: &Track, generation: u64) -> Result<()> {
     let stream = sources.stream(track).await?;
     engine
-        .load(LoadRequest {
-            source: stream.source,
-            format_hint: stream.format_hint,
-            gain: stream.gain,
-        })
+        .load(
+            LoadRequest {
+                source: stream.source,
+                format_hint: stream.format_hint,
+                gain: stream.gain,
+            },
+            generation,
+        )
         .await
 }
 
@@ -112,6 +173,13 @@ fn update_media_session(state: Option<media_session::MediaState>, session: State
     session.update(state);
 }
 
+/// Only Windows has this session; elsewhere the window's updates are accepted and ignored.
+#[cfg(not(windows))]
+#[tauri::command]
+fn update_media_session(state: Option<serde_json::Value>) {
+    let _ = state;
+}
+
 #[tauri::command]
 fn set_presence_enabled(enabled: bool, state: State<'_, AppState>) {
     state.presence.set_enabled(enabled);
@@ -123,8 +191,40 @@ fn pause(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn resume(state: State<'_, AppState>) {
+async fn resume(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    #[cfg(target_os = "android")]
+    mobile::resume(&app).await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
     state.engine.resume();
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_system_theme(app: AppHandle, theme: String) -> Result<()> {
+    #[cfg(target_os = "android")]
+    mobile::set_theme(&app, &theme).await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, theme);
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_media_session(app: AppHandle, liked: bool, repeat: String, shuffle: bool, artwork: Option<String>) -> Result<()> {
+    #[cfg(target_os = "android")]
+    mobile::sync_session(&app, liked, &repeat, shuffle, artwork.as_deref().unwrap_or("")).await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, liked, repeat, shuffle, artwork);
+    Ok(())
+}
+
+#[tauri::command]
+async fn background_app(app: AppHandle) -> Result<()> {
+    #[cfg(target_os = "android")]
+    mobile::background(&app).await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
 }
 
 #[tauri::command]
@@ -226,6 +326,37 @@ async fn collections_reorder(ids: Vec<String>, state: State<'_, AppState>) -> Re
     state.library.reorder_collections(&ids)
 }
 
+/// Copies a library brought over from another device without deleting what is already here.
+#[tauri::command]
+async fn library_merge(snapshot: Snapshot, state: State<'_, AppState>) -> Result<Snapshot> {
+    state.library.merge_snapshot(&snapshot)?;
+    state.library.snapshot()
+}
+
+#[tauri::command]
+async fn handoff_phone_start(playback: PlaybackTransfer, state: State<'_, AppState>) -> Result<handoff::PhoneCode> {
+    let library = state.library.snapshot()?;
+    state.handoff.start_phone(playback, library)
+}
+
+#[tauri::command]
+async fn handoff_phone_stop(state: State<'_, AppState>) -> Result<()> {
+    state.handoff.stop_phone();
+    Ok(())
+}
+
+#[tauri::command]
+async fn handoff_phone_receive(code: String) -> Result<handoff::PhoneTransfer> {
+    tauri::async_runtime::spawn_blocking(move || handoff::receive_from_phone(&code))
+        .await
+        .map_err(|err| Error::Unavailable(err.to_string()))?
+}
+
+#[tauri::command]
+async fn lyrics_for(track: Track, state: State<'_, AppState>) -> Result<lyrics::Lyrics> {
+    state.lyrics.lookup(state.sources.http(), &track).await
+}
+
 fn app_dirs(app: &AppHandle) -> Result<AppDirs> {
     let unavailable = |e: tauri::Error| Error::Unavailable(e.to_string());
     Ok(AppDirs {
@@ -282,11 +413,16 @@ fn terminal_handoff(app: AppHandle) -> Result<Option<UiPrefs>> {
     Ok(Some(app_dirs(&app)?.load_prefs()))
 }
 
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    // YouTube and SoundCloud already connect on Android with this client.
+    // Spotify is handled separately: its Fastly address has an IPv6 that is
+    // unreachable from some networks, and a finished TCP handshake there never
+    // falls back to IPv4.
+    reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).gzip(true)
+}
+
 fn http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .gzip(true)
-        .build()
+    http_builder().build()
 }
 
 fn init_state(app: &AppHandle) -> std::result::Result<AppState, Box<dyn std::error::Error>> {
@@ -298,7 +434,11 @@ fn init_state(app: &AppHandle) -> std::result::Result<AppState, Box<dyn std::err
 
     let emitter = app.clone();
     let engine = AudioEngine::spawn(http.clone(), move |event| {
-        let _ = emitter.emit(PLAYER_EVENT, event);
+        #[cfg(windows)]
+        thumbbar::on_player_event(&event);
+        let _ = emitter.emit(PLAYER_EVENT, &event);
+        #[cfg(target_os = "android")]
+        mobile::event(&emitter, event);
     });
 
     Ok(AppState {
@@ -306,11 +446,15 @@ fn init_state(app: &AppHandle) -> std::result::Result<AppState, Box<dyn std::err
         engine,
         presence: Presence::spawn(),
         library: Library::open(&data_dir.join(LIBRARY_FILE))?,
+        handoff: Handoff::new(),
+        lyrics: lyrics::LyricsCache::open(&data_dir),
     })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     #[cfg(desktop)]
     run_terminal_if_requested();
 
@@ -318,12 +462,24 @@ pub fn run() {
     // Registered first: a second launch only brings the running window back, e.g. from the tray.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show(app)));
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(mobile::init());
 
     builder
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = init_state(app.handle())?;
             app.manage(state);
+            #[cfg(target_os = "android")]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let engine = handle.state::<AppState>().engine.clone();
+                    if let Err(error) = mobile::configure(&handle, engine).await {
+                        let _ = handle.emit(PLAYER_EVENT, audio::engine::PlayerEvent::Error { message: error.to_string() });
+                    }
+                });
+            }
 
             #[cfg(desktop)]
             {
@@ -331,6 +487,9 @@ pub fn run() {
                 let tray = tray::Tray::create(app.handle(), &prefs.locale, prefs.close_to_tray)?;
                 app.manage(tray);
             }
+
+            #[cfg(windows)]
+            thumbbar::attach(app.handle());
 
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
@@ -354,8 +513,17 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            background_app,
+            sync_media_session,
+            set_system_theme,
             search_youtube,
             search_soundcloud,
+            artist_page,
+            release_tracks,
+            track_playlists_youtube,
+            track_playlists_soundcloud,
+            save_release,
+            similar_tracks,
             prefetch,
             import_playlist,
             recognize_video,
@@ -369,7 +537,6 @@ pub fn run() {
             set_audio_device,
             update_presence,
             set_presence_enabled,
-            #[cfg(windows)]
             update_media_session,
             library_snapshot,
             library_import_legacy,
@@ -385,6 +552,11 @@ pub fn run() {
             collection_set_pinned,
             collection_delete,
             collections_reorder,
+            library_merge,
+            handoff_phone_start,
+            handoff_phone_stop,
+            handoff_phone_receive,
+            lyrics_for,
             #[cfg(windows)]
             open_terminal_mode,
             #[cfg(windows)]

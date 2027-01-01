@@ -41,7 +41,10 @@ Measured on the same Windows 11 PC while playing music, summing every process of
 ## Features
 
 **Listening**
-- Search YouTube Music and SoundCloud at once. Every track shows the service it comes from.
+- Search YouTube Music and SoundCloud at once: tracks, artists and playlists. Every track shows the service it comes from.
+- Artist pages with popular tracks, releases and similar artists.
+- Auto mode keeps the queue going with tracks similar to the one that is playing.
+- Synced lyrics from LRCLIB.
 - Native playback in Rust that starts while the track is still downloading, with volume normalization from YouTube loudness data.
 - Queue you can reorder by dragging, shuffle and repeat, keyboard shortcuts.
 - Pick the output device, or follow the Windows default when headphones are plugged in. Playback moves between devices without losing its place.
@@ -50,12 +53,14 @@ Measured on the same Windows 11 PC while playing music, summing every process of
 - Your own playlists: create, rename in place, add tracks from the right-click menu, drag to reorder, set a custom cover.
 - Import public playlists and albums from Spotify, SoundCloud and YouTube Music by link. Spotify tracks are matched and played through YouTube Music, without a Spotify account.
 - Find the song from a video: paste a link to a TikTok, a Reel or a YouTube Short, let Shazam name the music and pick a playlist for it.
+- "Find in playlists" shows which of your playlists, and which public ones, have a track.
 - Liked tracks, recently played, pinned playlists. Everything is stored locally in SQLite.
 
 **Interface**
 - Dark, light and system themes, six accent colors, animations that can be turned off.
 - English, Russian and Ukrainian.
 - "Listening to SCARPIFY" in your Discord status, with cover and progress.
+- Move the current track, playback position, queue and library between the computer and the phone with a one-time 6-digit code on your own Wi-Fi. Both directions start from Settings. No account and no cloud server. See [mobile/README.md](mobile/README.md).
 
 <table>
   <tr>
@@ -67,6 +72,14 @@ Measured on the same Windows 11 PC while playing music, summing every process of
     <td><img src="docs/screenshots/settings-light.png" alt="Settings in the light theme"></td>
   </tr>
 </table>
+
+## Mobile
+
+The Android app is this same player: the Svelte interface and the Rust engine for search, playback, playlists and Spotify import. It is a Tauri Android build, not a second rewrite, because that reuses the YouTube, SoundCloud and library code instead of porting it. The phone project is `src-tauri/gen/android` and `src-tauri/android`. Desktop tray, terminal mode and Discord stay on desktop.
+
+Build a debug APK with `npm run android -- build --debug --target aarch64 --apk` after installing the Android SDK, NDK `27.2.12479018` and the Rust Android targets. The full steps are in [mobile/README.md](mobile/README.md). iOS can use the same Tauri app, but it has to be compiled with Xcode.
+
+There is no ready-made APK yet, so the Android app has to be built from source.
 
 ## Install
 
